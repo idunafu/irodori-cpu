@@ -39,6 +39,34 @@ void source_row(const Source & w, int64_t tap, int64_t o, float * row) {
     }
 }
 
+// Transpose eight channels of eight half weights at once. Each group of eight inputs then writes eight complete
+// cache lines before moving on, instead of revisiting the whole panel for each channel.
+void pack_half_panel(const uint16_t * src, int64_t in, uint16_t * dst) {
+    for (int64_t i = 0; i < in; i += 8) {
+        for (int o = 0; o < kCols; o += 8) {
+            __m128i pairs[8], quads[8];
+            for (int r = 0; r < 8; r += 2) {
+                const uint16_t * row = src + (o + r) * in + i;
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + in));
+                pairs[r] = _mm_unpacklo_epi16(a, b);
+                pairs[r + 1] = _mm_unpackhi_epi16(a, b);
+            }
+            for (int g : {0, 4}) {
+                for (int j = 0; j < 2; j++) {
+                    quads[g + 2 * j] = _mm_unpacklo_epi32(pairs[g + j], pairs[g + j + 2]);
+                    quads[g + 2 * j + 1] = _mm_unpackhi_epi32(pairs[g + j], pairs[g + j + 2]);
+                }
+            }
+            for (int j = 0; j < 4; j++) {
+                uint16_t * row = dst + (i + 2 * j) * kCols + o;
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(row), _mm_unpacklo_epi64(quads[j], quads[j + 4]));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(row + kCols), _mm_unpackhi_epi64(quads[j], quads[j + 4]));
+            }
+        }
+    }
+}
+
 /** quantize() of n values, 16 at a time, and the sum of the int8 values. */
 float quantize_row(const float * v, int64_t n, int8_t * q, int32_t * sum) {
     auto lanes = [](int64_t k) { return k >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << k) - 1); };
@@ -74,61 +102,64 @@ void pack(const Source & w, Format format, Packed & p) {
     p.k = w.k;
     const int64_t ot = tiles(w.out), in = w.in, nb = blocks(in), in2 = even(in);
     if (format == Format::F32 && w.type != DType::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
-    switch (format) {
-        case Format::F32: p.store.assign((size_t) (w.k * ot * in * kCols) * 4, 0); break;
-        case Format::F16: p.store.assign((size_t) (w.k * ot * in * kCols) * 2, 0); break;
-        case Format::BF16: p.store.assign((size_t) (w.k * ot * in2 * kCols) * 2, 0); break;
-        case Format::Int8:
-            p.store.assign((size_t) (w.k * ot * nb * kBlock * kCols), 0);
-            p.scales.assign((size_t) (w.k * ot * kCols), 0.0f);
-            p.sums.assign(p.scales.size(), 0);
-            break;
+    const int64_t bytes = format == Format::F32 ? in * 4 : format == Format::F16 ? in * 2 : format == Format::BF16 ? in2 * 2 : nb * kBlock;
+    const size_t panel_bytes = (size_t) (kCols * bytes);
+    p.store.reset(new uint8_t[w.k * ot * panel_bytes]);
+    if (format == Format::Int8) {
+        p.scales.assign((size_t) (w.k * ot * kCols), 0.0f);
+        p.sums.assign(p.scales.size(), 0);
     }
-    // Each tile of 32 output channels goes into panels of its own, so the tiles are shared out to the threads. Packed
-    // on one thread a value at a time, v5-Small-MF's Q8_0 file loaded at int8 in 1.58 s under CPUQuota=150% with 2
-    // threads, and in 0.55 s so (development machine, 2026-12-12). From disk, the page cache dropped, both took 4.55 s:
-    // reading the file sets the pace, and asking the system to read it ahead gained nothing.
     parallel_for(w.k * ot, [&](int64_t job) {
         const int64_t tap = job / ot, tile = job % ot;
+        const int64_t first = tile * kCols, cols = std::min(kCols, w.out - first);
+        uint8_t * panel = p.store.get() + job * panel_bytes;
+        // A full panel is overwritten, so let its thread fault in the pages. Only padding needs zeros. The int8
+        // row buffer below supplies its own zeros through the end of the last block.
+        if (cols < kCols || (format == Format::BF16 && in2 != in)) std::memset(panel, 0, panel_bytes);
+        if (format == Format::F16 && w.type == DType::F16 && cols == kCols && in % 8 == 0) {
+            const auto * src = static_cast<const uint16_t *>(w.data) + (tap * w.out + first) * in;
+            pack_half_panel(src, in, reinterpret_cast<uint16_t *>(panel));
+            return;
+        }
         std::vector<float> row((size_t) in);
         std::vector<int8_t> q((size_t) (nb * kBlock));
-        for (int64_t o = tile * kCols; o < std::min(w.out, (tile + 1) * kCols); o++) {
+        for (int64_t o = 0; o < cols; o++) {
             if (format == Format::F16 && w.type != DType::F16) {
                 // vcvtps2ph rounds to nearest even and overflows to infinity, as f16_bits does.
-                source_row(w, tap, o, row.data());
-                uint16_t * panel = reinterpret_cast<uint16_t *>(p.store.data()) + (tap * ot + tile) * in * kCols + o % kCols;
+                source_row(w, tap, first + o, row.data());
+                uint16_t * dst = reinterpret_cast<uint16_t *>(panel) + o;
                 alignas(32) uint16_t h[16];
                 int64_t i = 0;
                 for (; i + 16 <= in; i += 16) {
                     _mm256_store_si256(reinterpret_cast<__m256i *>(h), _mm512_cvtps_ph(_mm512_loadu_ps(row.data() + i), _MM_FROUND_TO_NEAREST_INT));
-                    for (int64_t m = 0; m < 16; m++) panel[(i + m) * kCols] = h[m];
+                    for (int64_t m = 0; m < 16; m++) dst[(i + m) * kCols] = h[m];
                 }
-                for (; i < in; i++) panel[i * kCols] = f16_bits(row[(size_t) i]);
+                for (; i < in; i++) dst[i * kCols] = f16_bits(row[(size_t) i]);
             } else if (format == Format::F32 || format == Format::F16) {
                 const size_t size = format == Format::F32 ? 4 : 2;
-                const size_t at = (size_t) (((tap * ot + tile) * in) * kCols + o % kCols);
-                const size_t from = (size_t) ((tap * w.out + o) * in);
-                for (int64_t i = 0; i < in; i++) {
-                    std::memcpy(&p.store[(at + (size_t) (i * kCols)) * size], static_cast<const uint8_t *>(w.data) + (from + (size_t) i) * size, size);
-                }
+                const auto * src = static_cast<const uint8_t *>(w.data) + (tap * w.out + first + o) * in * size;
+                for (int64_t i = 0; i < in; i++) std::memcpy(panel + (i * kCols + o) * size, src + i * size, size);
             } else if (format == Format::BF16) {
-                source_row(w, tap, o, row.data());
-                uint16_t * panel = reinterpret_cast<uint16_t *>(p.store.data()) + (tap * ot + tile) * in2 * kCols;
-                for (int64_t i = 0; i < in; i++) panel[(i / 2 * kCols + o % kCols) * 2 + i % 2] = bf16_bits(row[(size_t) i]);
+                source_row(w, tap, first + o, row.data());
+                uint16_t * dst = reinterpret_cast<uint16_t *>(panel) + o * 2;
+                alignas(32) uint16_t h[16];
+                int64_t i = 0;
+                for (; i + 16 <= in; i += 16) {
+                    _mm256_store_si256(reinterpret_cast<__m256i *>(h), (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(row.data() + i)));
+                    for (int m = 0; m < 16; m += 2) std::memcpy(dst + (i + m) * kCols, h + m, 4);
+                }
+                for (; i < in; i++) dst[i / 2 * kCols * 2 + i % 2] = bf16_bits(row[(size_t) i]);
             } else {
-                source_row(w, tap, o, row.data());
+                source_row(w, tap, first + o, row.data());
                 int32_t sum;
                 const float scale = quantize_row(row.data(), in, q.data(), &sum);
-                for (int64_t j = 0; j < nb; j++) {
-                    int8_t * panel = reinterpret_cast<int8_t *>(p.store.data()) + ((tap * ot + tile) * nb + j) * kBlock * kCols;
-                    for (int64_t i = 0; i < kBlock; i += 4) std::memcpy(panel + (i / 4 * kCols + o % kCols) * 4, &q[(size_t) (j * kBlock + i)], 4);
-                }
-                p.scales[(size_t) ((tap * ot + tile) * kCols + o % kCols)] = scale;
-                p.sums[(size_t) ((tap * ot + tile) * kCols + o % kCols)] = -128 * sum;
+                for (int64_t i = 0; i < nb * kBlock; i += 4) std::memcpy(panel + i * kCols + o * 4, q.data() + i, 4);
+                p.scales[(size_t) (job * kCols + o)] = scale;
+                p.sums[(size_t) (job * kCols + o)] = -128 * sum;
             }
         }
     });
-    p.values = p.store.data();
+    p.values = p.store.get();
 }
 
 }  // namespace avx512

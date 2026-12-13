@@ -50,20 +50,6 @@ struct Product {
     int64_t y_from = 0;  // the row y begins at
 };
 
-/** bf16_bits() of 16 values: the same integer rounding, a denormal to a signed zero and a NaN kept quiet. */
-__m256i bf16_16(__m512 v) {
-    const __m512i u = _mm512_castps_si512(v);
-    const __m512i rounded = _mm512_srli_epi32(
-        _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7fff)), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))), 16);
-    const __m512i abs = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
-    const __m512i sign = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x8000));
-    const __mmask16 denormal = _mm512_cmpeq_epi32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7f800000)), _mm512_setzero_si512());
-    const __mmask16 nan = _mm512_cmpgt_epi32_mask(abs, _mm512_set1_epi32(0x7f800000));
-    __m512i out = _mm512_mask_mov_epi32(rounded, denormal, sign);
-    out = _mm512_mask_mov_epi32(out, nan, _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x40)));
-    return _mm512_cvtepi32_epi16(out);
-}
-
 __mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
 
 /** Storage kept for the thread and grown as needed, left uninitialized. */
@@ -99,7 +85,10 @@ void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8
     const int64_t in = w.in;
     if (w.format == Format::BF16) {
         int64_t i = 0;
-        for (; i + 16 <= in; i += 16) _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), bf16_16(_mm512_loadu_ps(xr + i)));
+        for (; i + 16 <= in; i += 16) {
+            const __m256bh rounded = _mm512_cvtneps_pbh(_mm512_loadu_ps(xr + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) rounded);
+        }
         for (; i < in; i++) bf16[i] = bf16_bits(xr[i]);
         if (even(in) > in) bf16[in] = 0;
         return;
