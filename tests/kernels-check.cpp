@@ -74,11 +74,32 @@ bool check_attention(const Kernels & fast, const Kernels & plain) {
                 for (float & x : *a) x = unit(g);
             }
             const float scale = 1.0f / std::sqrt((float) dim);
-            fast.attention(q.data(), nq, k.data(), v.data(), nk, heads, dim, scale, y.data());
-            plain.attention(q.data(), nq, k.data(), v.data(), nk, heads, dim, scale, ref.data());
+            const KvSegment seg{k.data(), v.data(), nk, 1.0f};
+            fast.attention(q.data(), nq, &seg, 1, heads, dim, scale, y.data());
+            plain.attention(q.data(), nq, &seg, 1, heads, dim, scale, ref.data());
             const double d = snr(y, ref);
             if (!(d >= 100)) {
                 std::printf("attention dim %lld, %d queries, %d keys FAILED SNR %.1f dB\n", (long long) dim, nq, nk, d);
+                ok = false;
+            }
+            worst = std::min(worst, d);
+        }
+        // Multi-segment attention with unaligned segment boundaries and non-unit speaker scaling.
+        {
+            const int64_t nq = 19, l0 = 7, l1 = 23, l2 = 19;
+            std::vector<float> q(nq * width), k0(l0 * width), v0(l0 * width), k1(l1 * width), v1(l1 * width),
+                k2(l2 * width), v2(l2 * width), y(q.size()), ref(q.size());
+            for (auto * a : {&q, &k0, &v0, &k1, &v1, &k2, &v2}) {
+                for (float & x : *a) x = unit(g);
+            }
+            const KvSegment segs[3] = {{k0.data(), v0.data(), l0, 1.0f}, {k1.data(), v1.data(), l1, 0.75f},
+                                       {k2.data(), v2.data(), l2, 1.0f}};
+            const float scale = 1.0f / std::sqrt((float) dim);
+            fast.attention(q.data(), nq, segs, 3, heads, dim, scale, y.data());
+            plain.attention(q.data(), nq, segs, 3, heads, dim, scale, ref.data());
+            const double d = snr(y, ref);
+            if (!(d >= 100)) {
+                std::printf("attention segments dim %lld FAILED SNR %.1f dB\n", (long long) dim, d);
                 ok = false;
             }
             worst = std::min(worst, d);

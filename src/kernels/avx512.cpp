@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -86,90 +85,181 @@ void weigh_values(const float * const * s, int64_t nr, const float * v, int64_t 
             UNROLL for (int e = 0; e < V; e++) out[r][e] = _mm512_fmadd_ps(p, vj[e], out[r][e]);
         }
     }
-    for (int64_t r = 0; r < nr; r++) {
+    // Compile-time unrolled epilogue keeps all R*V accumulators in ZMM registers (a runtime r loop forces GCC to spill).
+    UNROLL for (int r = 0; r < R; r++) {
+        if (r >= nr) break;
         const __m512 scale = _mm512_set1_ps(inv[r]);
-        for (int e = 0; e < V; e++) _mm512_storeu_ps(y[r] + 16 * e, _mm512_mul_ps(out[r][e], scale));
+        UNROLL for (int e = 0; e < V; e++) _mm512_storeu_ps(y[r] + 16 * e, _mm512_mul_ps(out[r][e], scale));
     }
 }
 
-// Each head's keys are transposed in blocks of 32. A query broadcast feeds two vectors of scores and 12 queries
-// share each pair of key vectors. The 24 accumulators fit beside the operands, as in the F32 products.
-void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
-               int64_t head_dim, float scale, float * y) {
-    if (head_dim % 16 != 0 || head_dim > 128) throw std::logic_error("heads must be a multiple of 16 values, at most 128");
+/** Transpose a 16x16 float block in AVX-512 registers, optionally multiplying every element by `scale`. */
+template <bool Scaled>
+inline void transpose16x16(const float * src, int64_t src_stride, float * dst, int64_t dst_stride, __m512 scale) {
+    __m512 r[16], t[16], u[16], v[16];
+    UNROLL for (int i = 0; i < 16; i++) {
+        __m512 row = _mm512_loadu_ps(src + i * src_stride);
+        if constexpr (Scaled) row = _mm512_mul_ps(row, scale);
+        r[i] = row;
+    }
+    UNROLL for (int i = 0; i < 16; i += 2) {
+        t[i] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+    }
+    UNROLL for (int g = 0; g < 16; g += 4) {
+        UNROLL for (int j = 0; j < 2; j++) {
+            u[g + 2 * j] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[g + j]), _mm512_castps_pd(t[g + j + 2])));
+            u[g + 2 * j + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[g + j]), _mm512_castps_pd(t[g + j + 2])));
+        }
+    }
+    UNROLL for (int p : {0, 8}) {
+        UNROLL for (int q = 0; q < 4; q++) {
+            v[p + q] = _mm512_shuffle_f32x4(u[p + q], u[p + 4 + q], 0x88);
+            v[p + 4 + q] = _mm512_shuffle_f32x4(u[p + q], u[p + 4 + q], 0xdd);
+        }
+    }
+    UNROLL for (int q = 0; q < 4; q++) {
+        _mm512_storeu_ps(dst + (0 + q) * dst_stride, _mm512_shuffle_f32x4(v[0 + q], v[8 + q], 0x88));
+        _mm512_storeu_ps(dst + (8 + q) * dst_stride, _mm512_shuffle_f32x4(v[0 + q], v[8 + q], 0xdd));
+        _mm512_storeu_ps(dst + (4 + q) * dst_stride, _mm512_shuffle_f32x4(v[4 + q], v[12 + q], 0x88));
+        _mm512_storeu_ps(dst + (12 + q) * dst_stride, _mm512_shuffle_f32x4(v[4 + q], v[12 + q], 0xdd));
+    }
+}
+
+void pack_head_kv(const KvSegment * segs, int n_segs, int64_t width, int64_t h, int64_t head_dim, float * kt, float * vh) {
+    constexpr int64_t kKeys = 32;
+    auto pack_scalar = [&](const KvSegment & seg, int64_t j, int64_t dst_j, bool scaled, __m512 sc) {
+        const float * kj = seg.k + j * width + h * head_dim;
+        const float * vj = seg.v + j * width + h * head_dim;
+        float * col = kt + (dst_j / kKeys) * head_dim * kKeys + (dst_j % kKeys);
+        float * vd = vh + dst_j * head_dim;
+        if (scaled) {
+            for (int64_t d = 0; d < head_dim; d++) col[d * kKeys] = kj[d] * seg.scale;
+            for (int64_t d = 0; d < head_dim; d += 16) _mm512_storeu_ps(vd + d, _mm512_mul_ps(_mm512_loadu_ps(vj + d), sc));
+        } else {
+            for (int64_t d = 0; d < head_dim; d++) col[d * kKeys] = kj[d];
+            for (int64_t d = 0; d < head_dim; d += 16) _mm512_storeu_ps(vd + d, _mm512_loadu_ps(vj + d));
+        }
+    };
+    int64_t dst_j = 0;
+    for (int s = 0; s < n_segs; s++) {
+        const KvSegment & seg = segs[s];
+        const bool scaled = seg.scale != 1.0f;
+        const __m512 sc = _mm512_set1_ps(seg.scale);
+        int64_t j = 0;
+        // Align dst_j to a 16-key boundary so every 16x16 transpose lands within one 32-key block of kt.
+        const int64_t lead = std::min(seg.len, (16 - (dst_j % 16)) % 16);
+        for (; j < lead; j++, dst_j++) pack_scalar(seg, j, dst_j, scaled, sc);
+        for (; j + 16 <= seg.len; j += 16, dst_j += 16) {
+            const float * kb = seg.k + j * width + h * head_dim;
+            float * dst = kt + (dst_j / kKeys) * head_dim * kKeys + (dst_j % kKeys);
+            for (int64_t d = 0; d < head_dim; d += 16) {
+                if (scaled) {
+                    transpose16x16<true>(kb + d, width, dst + d * kKeys, kKeys, sc);
+                } else {
+                    transpose16x16<false>(kb + d, width, dst + d * kKeys, kKeys, sc);
+                }
+            }
+            for (int64_t i = 0; i < 16; i++) {
+                const float * vj = seg.v + (j + i) * width + h * head_dim;
+                float * vd = vh + (dst_j + i) * head_dim;
+                for (int64_t d = 0; d < head_dim; d += 16) {
+                    __m512 vv = _mm512_loadu_ps(vj + d);
+                    if (scaled) vv = _mm512_mul_ps(vv, sc);
+                    _mm512_storeu_ps(vd + d, vv);
+                }
+            }
+        }
+        for (; j < seg.len; j++, dst_j++) pack_scalar(seg, j, dst_j, scaled, sc);
+    }
+}
+
+void score_and_weigh(const float * q, int64_t r0, int64_t nr, int64_t width, int64_t h, int64_t head_dim, float scale,
+                     const float * kt, const float * vh, int64_t n_kv, int64_t padded, float * s, float * y) {
     constexpr int64_t kQ = 12, kKeys = 32;
-    const int64_t width = heads * head_dim, padded = (n_kv + kKeys - 1) / kKeys * kKeys, vectors = head_dim / 16;
+    const int64_t vectors = head_dim / 16;
+    // Stage and pre-scale the kQ queries contiguously in L1 so the score loop uses stride head_dim with no GPR spills.
+    alignas(64) float ql[kQ * 128];
+    const __m512 sc = _mm512_set1_ps(scale);
+    for (int64_t rr = 0; rr < kQ; rr++) {
+        const float * src = q + (r0 + std::min(rr, nr - 1)) * width + h * head_dim;
+        float * dst = ql + rr * head_dim;
+        for (int64_t d = 0; d < head_dim; d += 16) _mm512_store_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(src + d), sc));
+    }
+    for (int64_t j = 0; j < padded; j += kKeys) {
+        __m512 acc0[kQ], acc1[kQ];
+        UNROLL for (int rr = 0; rr < kQ; rr++) acc0[rr] = acc1[rr] = _mm512_setzero_ps();
+        const float * block = kt + j * head_dim;
+        for (int64_t d = 0; d < head_dim; d++) {
+            const __m512 k0 = _mm512_loadu_ps(block + d * kKeys);
+            const __m512 k1 = _mm512_loadu_ps(block + d * kKeys + 16);
+            UNROLL for (int rr = 0; rr < kQ; rr++) {
+                const __m512 x = _mm512_set1_ps(ql[rr * head_dim + d]);
+                acc0[rr] = _mm512_fmadd_ps(x, k0, acc0[rr]);
+                acc1[rr] = _mm512_fmadd_ps(x, k1, acc1[rr]);
+            }
+        }
+        UNROLL for (int rr = 0; rr < kQ; rr++) {
+            float * row = s + rr * padded + j;
+            _mm512_storeu_ps(row, acc0[rr]);
+            _mm512_storeu_ps(row + 16, acc1[rr]);
+        }
+    }
+    float inv[kQ];
+    for (int64_t rr = 0; rr < nr; rr++) {
+        float * sr = s + rr * padded;
+        __m512 most = _mm512_set1_ps(-INFINITY);
+        for (int64_t j = 0; j < n_kv; j += 16) most = _mm512_max_ps(most, _mm512_mask_loadu_ps(most, lanes(n_kv - j), sr + j));
+        const __m512 m = _mm512_set1_ps(_mm512_reduce_max_ps(most));
+        __m512 sum = _mm512_setzero_ps();
+        for (int64_t j = 0; j < n_kv; j += 16) {
+            const __mmask16 l = lanes(n_kv - j);
+            const __m512 e = _mm512_maskz_mov_ps(l, exp_ps(_mm512_sub_ps(_mm512_loadu_ps(sr + j), m)));
+            _mm512_storeu_ps(sr + j, e);
+            sum = _mm512_add_ps(sum, e);
+        }
+        inv[rr] = 1.0f / _mm512_reduce_add_ps(sum);
+    }
+    const int rows = vectors <= 4 ? 6 : 2;
+    for (int64_t g = 0; g < nr; g += rows) {
+        const int64_t ng = std::min<int64_t>(rows, nr - g);
+        const float * sr[6];
+        float * yr[6];
+        for (int64_t rr = 0; rr < rows; rr++) {
+            const int64_t r = g + std::min(rr, ng - 1);
+            sr[rr] = s + r * padded;
+            yr[rr] = y + (r0 + r) * width + h * head_dim;
+        }
+        switch (vectors) {
+            case 1: weigh_values<1, 6>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 2: weigh_values<2, 6>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 3: weigh_values<3, 6>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 4: weigh_values<4, 6>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 5: weigh_values<5, 2>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 6: weigh_values<6, 2>(sr, ng, vh, n_kv, inv + g, yr); break;
+            case 7: weigh_values<7, 2>(sr, ng, vh, n_kv, inv + g, yr); break;
+            default: weigh_values<8, 2>(sr, ng, vh, n_kv, inv + g, yr); break;
+        }
+    }
+}
+
+// Each head's keys are transposed in blocks of 32 via 16x16 AVX-512 transposes directly from the input segments.
+// A query broadcast feeds two vectors of scores and 12 queries share each pair of key vectors.
+void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs, int64_t heads,
+               int64_t head_dim, float scale, float * y) {
+    if (head_dim <= 0 || head_dim % 16 != 0 || head_dim > 128) throw std::logic_error("heads must be a multiple of 16 values, at most 128");
+    int64_t n_kv = 0;
+    for (int s = 0; s < n_segs; s++) n_kv += segs[s].len;
+    constexpr int64_t kQ = 12, kKeys = 32;
+    const int64_t width = heads * head_dim, padded = (n_kv + kKeys - 1) / kKeys * kKeys;
     parallel_for(heads, [&](int64_t h) {
-        // The softmax masks the unused keys of the last block before either reduction.
         thread_local std::vector<float> kt, vh, s;
         kt.resize((size_t) (head_dim * padded));
         vh.resize((size_t) (n_kv * head_dim));
         s.resize((size_t) (kQ * padded));
-        for (int64_t j = 0; j < n_kv; j++) {
-            const float * kj = k + j * width + h * head_dim;
-            float * col = kt.data() + j / kKeys * head_dim * kKeys + j % kKeys;
-            for (int64_t d = 0; d < head_dim; d++) col[d * kKeys] = kj[d];
-            std::copy(v + j * width + h * head_dim, v + j * width + (h + 1) * head_dim, vh.begin() + j * head_dim);
-        }
+        pack_head_kv(segs, n_segs, width, h, head_dim, kt.data(), vh.data());
         for (int64_t r0 = 0; r0 < n_q; r0 += kQ) {
-            const int64_t nr = std::min(kQ, n_q - r0);
-            const float * qr[kQ];
-            for (int64_t rr = 0; rr < kQ; rr++) qr[rr] = q + (r0 + std::min(rr, nr - 1)) * width + h * head_dim;
-            for (int64_t j = 0; j < padded; j += kKeys) {
-                __m512 acc0[kQ], acc1[kQ];
-                UNROLL for (int rr = 0; rr < kQ; rr++) acc0[rr] = acc1[rr] = _mm512_setzero_ps();
-                const float * block = kt.data() + j * head_dim;
-                for (int64_t d = 0; d < head_dim; d++) {
-                    const __m512 k0 = _mm512_loadu_ps(block + d * kKeys);
-                    const __m512 k1 = _mm512_loadu_ps(block + d * kKeys + 16);
-                    UNROLL for (int rr = 0; rr < kQ; rr++) {
-                        const __m512 x = _mm512_set1_ps(qr[rr][d]);
-                        acc0[rr] = _mm512_fmadd_ps(x, k0, acc0[rr]);
-                        acc1[rr] = _mm512_fmadd_ps(x, k1, acc1[rr]);
-                    }
-                }
-                UNROLL for (int rr = 0; rr < kQ; rr++) {
-                    float * row = s.data() + rr * padded + j;
-                    _mm512_storeu_ps(row, _mm512_mul_ps(acc0[rr], _mm512_set1_ps(scale)));
-                    _mm512_storeu_ps(row + 16, _mm512_mul_ps(acc1[rr], _mm512_set1_ps(scale)));
-                }
-            }
-            float inv[kQ];
-            for (int64_t rr = 0; rr < nr; rr++) {
-                float * sr = &s[(size_t) (rr * padded)];
-                __m512 most = _mm512_set1_ps(-INFINITY);
-                for (int64_t j = 0; j < n_kv; j += 16) most = _mm512_max_ps(most, _mm512_mask_loadu_ps(most, lanes(n_kv - j), sr + j));
-                const __m512 m = _mm512_set1_ps(_mm512_reduce_max_ps(most));
-                __m512 sum = _mm512_setzero_ps();
-                for (int64_t j = 0; j < n_kv; j += 16) {
-                    const __mmask16 l = lanes(n_kv - j);
-                    const __m512 e = _mm512_maskz_mov_ps(l, exp_ps(_mm512_sub_ps(_mm512_loadu_ps(sr + j), m)));
-                    _mm512_storeu_ps(sr + j, e);
-                    sum = _mm512_add_ps(sum, e);
-                }
-                inv[rr] = 1.0f / _mm512_reduce_add_ps(sum);
-            }
-            const int rows = vectors <= 4 ? 6 : 2;
-            for (int64_t g = 0; g < nr; g += rows) {
-                const int64_t ng = std::min<int64_t>(rows, nr - g);
-                const float * sr[6];
-                float * yr[6];
-                for (int64_t rr = 0; rr < rows; rr++) {
-                    const int64_t r = g + std::min(rr, ng - 1);
-                    sr[rr] = &s[(size_t) (r * padded)];
-                    yr[rr] = y + (r0 + r) * width + h * head_dim;
-                }
-                switch (vectors) {
-                    case 1: weigh_values<1, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 2: weigh_values<2, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 3: weigh_values<3, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 4: weigh_values<4, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 5: weigh_values<5, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 6: weigh_values<6, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 7: weigh_values<7, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    default: weigh_values<8, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                }
-            }
+            score_and_weigh(q, r0, std::min(kQ, n_q - r0), width, h, head_dim, scale, kt.data(), vh.data(), n_kv, padded, s.data(), y);
         }
     });
 }

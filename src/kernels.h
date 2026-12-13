@@ -63,6 +63,13 @@ struct ResidualUnit {
     const float * bias2;
 };
 
+/** One contiguous range of keys and values for attention, each entry scaled by `scale` (1.0f for unscaled). */
+struct KvSegment {
+    const float * k;
+    const float * v;
+    int64_t len;
+    float scale;
+};
 /*
  * Activations are time-major: a [T, C] array holds frame t's C channels at x + t * C.
  */
@@ -98,10 +105,10 @@ struct Kernels {
     void (*residual_units)(float * x, int64_t t, const ResidualUnit * units, int n, float * work);
 
     /**
-     * y[n_q, heads * head_dim] = softmax(scale q k^T) v for each head, over q[n_q, heads * head_dim] and k and
-     * v[n_kv, heads * head_dim], with no mask.
+     * y[n_q, heads * head_dim] = softmax(scale q k^T) v for each head, over q[n_q, heads * head_dim] and the
+     * concatenation of `n_segs` key/value segments (each scaled by its `scale`), with no mask.
      */
-    void (*attention)(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
+    void (*attention)(const float * q, int64_t n_q, const KvSegment * segs, int n_segs, int64_t heads,
                       int64_t head_dim, float scale, float * y);
 
     void (*swiglu)(float * a, const float * b, int64_t n);
