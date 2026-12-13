@@ -93,6 +93,7 @@ Muse. Earlier versions of the model are not read.
   against speech.cpp's worker, and v5-Small-MF again), `muse-worker.sh` (this worker on Muse's VM),
   `worker-bench.py` (a worker given one request after another, summing its stages), `timed.py` (wall time, peak memory and
   steal), `peak.cpp` (the host's FMA, vdpbf16ps, vpdpbusd and memory peaks), `share.py` (each stage's share of them),
+  `stage-profile.cpp` (a warm DiT step or codec pass by operation and shape on synthetic inputs),
   `attention.cpp` (`build/attention-bench [threads]`, the DiT's float32 attention without a model),
   `cer.py` (the CER of a worker's speech on speech-bench's sentences, heard by qwen3-asr-1.7b) and `precision-runs.sh`
   (every precision's speed, memory and CER).
@@ -644,6 +645,66 @@ instruction “明るく”. F32's codec gave 114.7 and 115.6 dB and the synthes
 with the benchmark voice gave the same WAVE bytes as 0a6682b at all three precisions. The 48 product and residual
 cases and 48 attention cases passed in Release, Debug and Clang's address and undefined behavior sanitizers.
 
+### Inside the DiT and decoder on Xeon w5-3423
+
+`build/stage-profile <model.gguf> dit|codec [threads [frames [repeats]]]` times the selected kernels on the
+caller's thread, including the wait for workers. It takes `IRODORI_PRECISION` and `IRODORI_KERNELS` as the checks
+do. It warms up once, then reports mean milliseconds per pass, the number of calls per pass and the share of
+wall time for each operation. The rates count two operations per matrix multiply-add. `other_ms` includes
+normalization, residual updates, buffer management and time in the harness. By default it uses four threads,
+five passes, 240 frames for one DiT branch with 30 text and 67 speaker tokens, or 96 frames for the decoder.
+The conditions and the time modulation are cached.
+
+On aba1391 the 192- and 96-channel residual blocks together took 56% of an f32 decode. Sampling instruction
+pointers with SIGPROF in warm passes put 92% of the decoder samples in the F32 tile and 86% of the DiT samples
+in the F16 weight tile. Both accumulate in float32. GCC kept all 24 sums in vector registers. Each input
+broadcast feeds two FMAs. Widening a panel of half weights ahead of the tile gave no consistent gain.
+At int8, checking the whole tile's input range once and using the same bounds for its scales cut the compiled
+tile from 5,320 to 4,038 bytes. A 12-row single-tap int8 tile ran slower than six rows.
+
+In 387a0f4 the DiT reads the branches in reverse order, reusing their key and value buffers for the conditions,
+and reads the residual stream directly in modulation. In four alternating pairs on 240 frames, warm time per
+step outside the products and attention (including the gates) fell from 27.45 to 15.64 ms at f32 and from
+23.42 to 14.99 ms at int8. The velocities matched byte for byte.
+
+In 4227f72 each f32 residual unit reads from one decoder buffer and writes the other. A thread computes the
+first snake for 96 rows plus the neighbours its taps read, up to 27 rows on each side. The overlap costs
+some extra snake evaluations but saves a pass over the entire layer and a barrier. The two snakes share
+thread-local storage. At bf16 and int8 the rounded inputs continue to span the layer.
+
+The v5-Small-MF worker at four steps, aba1391 and 4227f72, three alternating pairs on the same Xeon and boot
+as the previous table (2026-12-14, booted 2026-12-11 14:33 JST, GCC 16.2.1, AVX-512F/BW/VL, FMA, BF16 and
+VNNI, steal 0%). The same F16 and Q8_0 files, voice and CPU assignments. The 20 sentences produced 141.7 s
+of audio at f32 and 141.8 s at int8. The shorter run used sentences 2, 3 and 19 (16.1 s).
+Times are medians in seconds, excluding load, with peak RSS in MiB. Two threads ran under `CPUQuota=150%`.
+
+| Precision, threads | Sentences | RTFx before / after | Sampling | Codec | Peak RSS |
+|---|---|---|---|---|---|
+| f32, 4 | 20 | 3.086 / 3.197 | 19.39 / 18.43 | 25.10 / 24.41 | 3,191 / 3,191 |
+| int8, 4 | 20 | 7.333 / 7.863 | 7.96 / 7.19 | 10.02 / 9.61 | 2,039 / 2,039 |
+| bf16, 4 | 3 | 1.819 / 1.842 | 3.44 / 3.32 | 5.22 / 5.20 | 3,066 / 3,066 |
+| int8, 4 | 3 | 6.865 / 7.054 | 0.98 / 0.91 | 1.20 / 1.20 | 2,039 / 2,039 |
+| f32, 2 | 3 | 1.172 / 1.202 | 5.37 / 5.15 | 8.01 / 7.91 | 3,191 / 3,191 |
+| int8, 2 | 3 | 3.155 / 3.284 | 1.84 / 1.76 | 2.99 / 2.85 | 2,039 / 2,039 |
+
+On four threads f32 ran at 2.965 to 3.096 RTFx before and 3.171 to 3.236 after, a 3.6% gain at the medians.
+For int8 the three pairs were 7.297 / 7.863, 7.931 / 8.534 and 7.333 / 7.621. Each pair improved, but
+the ranges overlapped, so the size of the gain is less certain.
+On the shorter run both bf16 and int8 had overlapping ranges on four threads. On two threads all three runs
+were faster at each precision tested, by 2.6% at f32 and 4.1% at int8 at the medians.
+
+The best of eight four-thread `build/peak` runs gave 842 GFLOPS for FMA, 398 for vdpbf16ps, 2,524 G ops/s
+for vpdpbusd and 43.8 GB/s for reads. Against these peaks on the 20 sentences, f32 sampling went from 48.2%
+to 50.7% and the codec from 73.5% to 75.5%. Int8 sampling went from 39.2% to 43.4% and its codec from 61.5%
+to 64.1%. The three sentences at bf16 gave 64.6% to 66.9% for sampling and 84.7% to 85.2% for the codec.
+
+The same two MF dumps passed the AVX-512 stage checks at all three precisions. F32 synthesis gave 54.4
+and 48.2 dB. The checks now compare three branches of different context lengths against their individual
+passes and one and two fused residual units against their parts on 7, 193 and 250 rows. The 93 product and
+residual cases and 48 attention cases passed in Release, Debug and Clang's address and undefined behavior
+sanitizers. The seeded WAVE files matched aba1391 byte for byte at all three precisions. The plain int8
+exception below reproduced, with both dumps' float samples identical to those before the changes.
+
 ### Open questions
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
@@ -651,8 +712,8 @@ cases and 48 attention cases passed in Release, Debug and Clang's address and un
   same check with the reference and tags gave 7.0 dB. Both plain syntheses were bit identical to 0a6682b
   before conversion to PCM. The AVX-512 int8 syntheses gave 2.6 and 6.2 dB. The bound is unchanged.
 - f32 became 1.5% slower than cf00caf during the cleanup before the precisions (above); the cause is not found.
-- int8's products ran at 29 to 46% of vpdpbusd's peak with a scale for each block, before the codec's units were
-  fused and the scales went to rows; bf16's at 43 to 66% of vdpbf16ps's (above). Neither is measured again.
+- Repeat the Xeon measurements of peak shares on the development EPYC after fusion and row scaling. The
+  two hosts have very different vdpbf16ps throughput relative to FMA.
 - On mf-long the predicted length is 611 frames where the official code gives 610.
 - On Muse the codec still takes 61 to 64% of a long text's time with 0.1.2 (above), and Muse runs at 0.42 to 0.45 of
   the development machine's speed under `CPUQuota=150%`: each of its vCPUs computes and reads memory at about 0.4 of
