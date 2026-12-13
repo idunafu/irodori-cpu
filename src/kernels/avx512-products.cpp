@@ -50,22 +50,6 @@ struct Product {
     int64_t y_from = 0;  // the row y begins at
 };
 
-/** bf16_bits() of 16 values: the same integer rounding, a denormal to a signed zero and a NaN kept quiet. */
-__m256i bf16_16(__m512 v) {
-    const __m512i u = _mm512_castps_si512(v);
-    const __m512i rounded = _mm512_srli_epi32(
-        _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7fff)), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))), 16);
-    const __m512i abs = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
-    const __m512i sign = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x8000));
-    const __mmask16 denormal = _mm512_cmpeq_epi32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7f800000)), _mm512_setzero_si512());
-    const __mmask16 nan = _mm512_cmpgt_epi32_mask(abs, _mm512_set1_epi32(0x7f800000));
-    __m512i out = _mm512_mask_mov_epi32(rounded, denormal, sign);
-    out = _mm512_mask_mov_epi32(out, nan, _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x40)));
-    return _mm512_cvtepi32_epi16(out);
-}
-
-__mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
-
 /** Storage kept for the thread and grown as needed, left uninitialized. */
 template <typename T> class Scratch {
 public:
@@ -89,34 +73,6 @@ private:
 thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
 thread_local Scratch<float> t_scales[2];
-
-/**
- * A row of a product's input in the weight's format, by the same rounding as numeric.h's, so that the plain kernels
- * multiply the same values: BF16 pairs into bf16[even(in)], or int8 offset to unsigned into u8, padded with zeros to
- * whole blocks, and its scale into *scale.
- */
-void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8, float * scale) {
-    const int64_t in = w.in;
-    if (w.format == Format::BF16) {
-        int64_t i = 0;
-        for (; i + 16 <= in; i += 16) _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), bf16_16(_mm512_loadu_ps(xr + i)));
-        for (; i < in; i++) bf16[i] = bf16_bits(xr[i]);
-        if (even(in) > in) bf16[in] = 0;
-        return;
-    }
-    __m512 most = _mm512_setzero_ps();
-    for (int64_t i = 0; i < in; i += 16) most = _mm512_max_ps(most, _mm512_abs_ps(_mm512_maskz_loadu_ps(lanes(in - i), xr + i)));
-    const float m = _mm512_reduce_max_ps(most);
-    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
-    // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
-    const __m128i offset = _mm_set1_epi8((char) 0x80);
-    for (int64_t i = 0; i < blocks(in) * kBlock; i += 16) {
-        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - i), xr + i);
-        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
-    }
-    *scale = m / 127.0f;
-}
 
 bool rounds_input(const Packed & w) { return w.format == Format::BF16 || w.format == Format::Int8; }
 
@@ -176,11 +132,23 @@ int64_t row_bytes(const Packed & w) {
 }
 
 /** A tile's input rows of a term: rows of the input, or `zeros` where a row falls outside it. */
-template <int64_t R> void term_rows(const Term & term, int64_t r0, int64_t nr, int64_t bytes, const void * zeros, const uint8_t * xr[R]) {
+template <int64_t R>
+void term_rows(const Term & term, int64_t r0, int64_t nr, int64_t bytes, const void * zeros, const uint8_t * xr[R],
+               const float * scales = nullptr, const float * zero_scale = nullptr, const float ** xs = nullptr) {
+    if (nr == R && r0 >= term.lo && r0 + R <= term.hi) {
+        const int64_t first = r0 + term.offset;
+        const auto * x = static_cast<const uint8_t *>(term.x) + first * bytes;
+        UNROLL for (int64_t rr = 0; rr < R; rr++) {
+            xr[rr] = x + rr * bytes;
+            if (xs) xs[rr] = scales + first + rr;
+        }
+        return;
+    }
     for (int64_t rr = 0; rr < R; rr++) {
         const int64_t r = r0 + rr;
-        xr[rr] = rr < nr && r >= term.lo && r < term.hi ? static_cast<const uint8_t *>(term.x) + (r + term.offset) * bytes
-                                                         : static_cast<const uint8_t *>(zeros);
+        const bool valid = rr < nr && r >= term.lo && r < term.hi;
+        xr[rr] = valid ? static_cast<const uint8_t *>(term.x) + (r + term.offset) * bytes : static_cast<const uint8_t *>(zeros);
+        if (xs) xs[rr] = valid ? scales + (r + term.offset) : zero_scale;
     }
 }
 
@@ -257,11 +225,7 @@ void tile_int8(const Product & p, int64_t r0, int64_t nr, int64_t t, const void 
         const Term & term = p.terms[j];
         const uint8_t * xr[kRows8];
         const float * xs[kRows8];
-        term_rows<kRows8>(term, r0, nr, nb * kBlock, zeros, xr);
-        for (int rr = 0; rr < kRows8; rr++) {
-            const int64_t r = r0 + rr;
-            xs[rr] = rr < nr && r >= term.lo && r < term.hi ? p.x_scales + r + term.offset : zero_scale;
-        }
+        term_rows<kRows8>(term, r0, nr, nb * kBlock, zeros, xr, p.x_scales, zero_scale, xs);
         const size_t at = (size_t) (term.tap * ot + t);
         const int8_t * wp = static_cast<const int8_t *>(w.values) + at * nb * kBlock * kCols;
         // The integer sums start from the correction, which spares a subtraction per row.
@@ -348,6 +312,7 @@ void run(const std::vector<Product> & ps) {
 
 /** conv1d's product: output row r of tap j reads input row r + j d - (k - 1) d / 2, zero beyond the input. */
 Product convolution(const Input & in, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) {
+    if (w.k < 1) throw std::logic_error("a convolution needs at least one tap");
     if (w.k > 8) throw std::logic_error("convolutions wider than 8 taps are not written");
     Product p{y, w.out, t, &w, bias, in.scales, {}, (int) w.k};
     const int64_t pad = (w.k - 1) * dilation / 2;
@@ -363,7 +328,7 @@ void convolve(const float * x, int64_t t, const Packed & w, const float * bias, 
     run({convolution(in, t, w, bias, dilation, y)});
 }
 
-// The fused residual unit's buffers for a chunk of rows: conv1's output, conv2's input and output.
+// The two convolutions can reuse t_unit_x for their inputs since conv1 finishes before the second snake.
 thread_local Scratch<float> t_unit_h, t_unit_x, t_unit_a, t_unit_scales;
 thread_local Scratch<uint16_t> t_unit_bf16;
 thread_local Scratch<uint8_t> t_unit_u8;
@@ -376,7 +341,7 @@ thread_local Scratch<uint8_t> t_unit_u8;
  * peak where conv1 ran at 56 to 74%; fused, the codec of the 20 sentences took 19.81 s where it took 22.62 at int8
  * under 1.5 CPUs with 2 threads (development machine, 2026-12-13).
  */
-void unit(float * x, int64_t t, const ResidualUnit & u, const Input & in, const ResidualUnit * next, const Input & after) {
+void unit(const float * x, float * out, int64_t t, const ResidualUnit & u, const Input & in, const ResidualUnit * next, const Input & after) {
     const Packed & w1 = *u.conv1, & w2 = *u.conv2;
     if (w2.k != 1 || w2.in != w1.out || w2.out != w1.in) {
         throw std::logic_error("a residual unit's conv2 is not a linear layer back to its input");
@@ -388,6 +353,18 @@ void unit(float * x, int64_t t, const ResidualUnit & u, const Input & in, const 
     parallel_for((t + kChunk - 1) / kChunk, [&](int64_t chunk) {
         const int64_t r0 = chunk * kChunk, n = std::min(kChunk, t - r0);
         Product q1 = p1;
+        if (!rounds_input(w1)) {
+            // Include the neighbours read by the outer taps. Repeating the snake there lets each thread
+            // consume its own rows immediately, without streaming the entire layer through memory.
+            const int64_t lo = std::max<int64_t>(0, r0 + q1.terms[0].offset);
+            const int64_t hi = std::min(t, r0 + n + q1.terms[q1.n_terms - 1].offset);
+            float * local = t_unit_x.get((hi - lo) * c);
+            for (int64_t r = lo; r < hi; r++) snake_row(x + r * c, local + (r - lo) * c, c, u.snake1);
+            for (int j = 0; j < q1.n_terms; j++) {
+                q1.terms[j].x = local;
+                q1.terms[j].offset -= lo;
+            }
+        }
         q1.y = t_unit_h.get(kChunk * mid);
         q1.y_from = r0;
         run_rows(q1, r0, r0 + n, 0, tiles(mid), zeros.data(), &zero_scale);
@@ -407,41 +384,18 @@ void unit(float * x, int64_t t, const ResidualUnit & u, const Input & in, const 
         float * a = t_unit_a.get(kChunk * c);
         Product q2{a, c, n, &w2, u.bias2, scales, {{x2, 0, 0, n, 0}}, 1};
         run_rows(q2, 0, n, 0, tiles(c), zeros.data(), &zero_scale);
-        float * xr = x + r0 * c;
+        const float * xr = x + r0 * c;
+        float * yr = out + r0 * c;
         for (int64_t i = 0; i < n * c; i += 16) {
             const __mmask16 m = lanes(n * c - i);
-            _mm512_mask_storeu_ps(xr + i, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i)));
+            _mm512_mask_storeu_ps(yr + i, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i)));
         }
         if (!next) return;
         for (int64_t i = 0; i < n; i++) {
-            snake_row(xr + i * c, snaked, c, next->snake1);
+            snake_row(yr + i * c, snaked, c, next->snake1);
             after.round(*next->conv1, r0 + i, snaked);
         }
     });
-}
-
-/**
- * The units one after another. Where the products round their input, each unit rounds the next one's as it writes
- * its sums, into the other scratch set, which spares reading the layer back for it; where they multiply float32,
- * snake1 is written to work for each unit, as the next one's would take another buffer of the layer.
- */
-void units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
-    if (n == 0) return;
-    if (!rounds_input(*us[0].conv1)) {
-        for (int j = 0; j < n; j++) {
-            snake(x, work, t, us[j].conv1->in, us[j].snake1.alpha, us[j].snake1.inv_alpha);
-            const Input in(*us[j].conv1, work, t);
-            unit(x, t, us[j], in, nullptr, in);
-        }
-        return;
-    }
-    Input in(*us[0].conv1, x, t, &us[0].snake1);
-    for (int j = 0; j < n; j++) {
-        const ResidualUnit * next = j + 1 < n ? &us[j + 1] : nullptr;
-        const Input after = next ? Input(*next->conv1, t, (j + 1) % 2) : in;
-        unit(x, t, us[j], in, next, after);
-        in = after;
-    }
 }
 
 void convolve_transposed(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y,
@@ -484,7 +438,26 @@ void snake_conv_transpose(const float * x, int64_t t, const Snake & s, float * w
     convolve_transposed(work, t, w, bias, stride, y, nullptr);
 }
 
-void residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) { units(x, t, us, n, work); }
+float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
+    if (n == 0) return x;
+    if (!rounds_input(*us[0].conv1)) {
+        // Keep x intact until every thread has read its neighbours.
+        for (int j = 0; j < n; j++) {
+            const Input in(*us[j].conv1, x, t);
+            unit(x, work, t, us[j], in, nullptr, in);
+            std::swap(x, work);
+        }
+        return x;
+    }
+    Input in(*us[0].conv1, x, t, &us[0].snake1);
+    for (int j = 0; j < n; j++) {
+        const ResidualUnit * next = j + 1 < n ? &us[j + 1] : nullptr;
+        const Input after = next ? Input(*next->conv1, t, (j + 1) % 2) : in;
+        unit(x, x, t, us[j], in, next, after);
+        in = after;
+    }
+    return x;
+}
 
 }  // namespace avx512
 }  // namespace irodori

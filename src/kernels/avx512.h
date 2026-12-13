@@ -25,7 +25,40 @@ void snake_conv1d(const float * x, int64_t t, const Snake & s, float * work, con
                   int64_t dilation, float * y);
 void snake_conv_transpose(const float * x, int64_t t, const Snake & s, float * work, const Packed & w, const float * bias,
                           int64_t stride, float * y);
-void residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work);
+float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work);
+
+inline __mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
+
+/**
+ * A row of a product's input in the weight's format, by the same rounding as numeric.h's, so that the plain kernels
+ * multiply the same values: BF16 pairs into bf16[even(in)], or int8 offset to unsigned into u8, padded with zeros to
+ * whole blocks, and its scale into *scale.
+ */
+inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8, float * scale) {
+    const int64_t in = w.in;
+    if (w.format == Format::BF16) {
+        int64_t i = 0;
+        for (; i + 16 <= in; i += 16) {
+            const __m256bh rounded = _mm512_cvtneps_pbh(_mm512_loadu_ps(xr + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) rounded);
+        }
+        for (; i < in; i++) bf16[i] = bf16_bits(xr[i]);
+        if (even(in) > in) bf16[in] = 0;
+        return;
+    }
+    __m512 most = _mm512_setzero_ps();
+    for (int64_t i = 0; i < in; i += 16) most = _mm512_max_ps(most, _mm512_abs_ps(_mm512_maskz_loadu_ps(lanes(in - i), xr + i)));
+    const float m = _mm512_reduce_max_ps(most);
+    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
+    // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
+    const __m128i offset = _mm_set1_epi8((char) 0x80);
+    for (int64_t i = 0; i < blocks(in) * kBlock; i += 16) {
+        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - i), xr + i);
+        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
+    }
+    *scale = m / 127.0f;
+}
 
 // sin^2 x for |x| below about 1e4: x - q pi/2 = r in three parts, then sin r by the minimax polynomial of Cephes's sinf
 // on [-pi/4, pi/4], squared, and for odd q cos^2 r = 1 - sin^2 r, which is at least 1/2 there: one polynomial, where

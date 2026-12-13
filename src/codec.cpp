@@ -131,7 +131,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
             count_macs((double) t * (conv1.in * conv1.out * conv1.k + conv2.in * conv2.out * conv2.k));
             units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias, dilation, snake(res + ".snake2"), &conv2.w, conv2.bias};
         }
-        k_.residual_units(x, t, units, kResidualUnits, a);
+        if (k_.residual_units(x, t, units, kResidualUnits, a) == a) std::swap(x, a);
         report(("codec_block" + std::to_string(b)).c_str(), x, c);
     }
 
