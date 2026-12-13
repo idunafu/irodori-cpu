@@ -194,11 +194,12 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         }
     };
     auto modulate = [&](const std::vector<float> & x, const std::vector<float> & shift, const std::vector<float> & scl, std::vector<float> & h) {
-        h = x;
+        h.resize(x.size());
         rows([&](int64_t r) {
+            const float * xr = &x[(size_t) (r * dim_)];
             float * hr = &h[(size_t) (r * dim_)];
-            rms_norm(hr, 1, dim_, eps_);
-            for (int64_t i = 0; i < dim_; i++) hr[i] = hr[i] * (scl[(size_t) i] + 1.0f) + shift[(size_t) i];
+            const float norm = rms_scale(xr, dim_, eps_);
+            for (int64_t i = 0; i < dim_; i++) hr[i] = (xr[i] * norm) * (scl[(size_t) i] + 1.0f) + shift[(size_t) i];
         });
     };
     auto add_gated = [&](std::vector<float> & x, const std::vector<float> & d, const std::vector<float> & gate) {
@@ -208,6 +209,7 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
     };
     // The sections each branch attends to after the latent's own keys, in the official order.
     std::vector<std::vector<int>> sections((size_t) nb);
+    int64_t capacity = rows_all;
     for (int64_t b = 0; b < nb; b++) {
         const Branch & br = branches[(size_t) b];
         std::vector<int> & list = sections[(size_t) b];
@@ -217,13 +219,19 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         if (br.caption) list.push_back(Prepared::Caption);
         if (br.style) list.push_back(Prepared::Style);
         if (br.speaker == Branch::Speaker::Noise && p.tokens[Prepared::SpeakerNoise] == 0) throw std::logic_error("a branch attends to speaker noise that was not given");
+        int64_t end = (b + 1) * s;
+        for (int section : list) end += p.tokens[section];
+        capacity = std::max(capacity, end);
     }
 
-    std::vector<float> x0 = linears_.apply("dit.in_proj.weight", x_in, s), x((size_t) (rows_all * dim_));
-    for (int64_t b = 0; b < nb; b++) std::copy(x0.begin(), x0.end(), x.begin() + b * s * dim_);
-    std::vector<float> keys, values, y((size_t) (rows_all * dim_));
+    std::vector<float> x = linears_.apply("dit.in_proj.weight", x_in, s);
+    x.resize((size_t) (rows_all * dim_));
+    for (int64_t b = 1; b < nb; b++) std::copy_n(x.begin(), s * dim_, x.begin() + b * s * dim_);
+    std::vector<float> y(x.size());
     // Each layer writes the same shapes. After attention, k can hold the gate and q either residual update.
     std::vector<float> h, q, k, v, a, u;
+    k.reserve((size_t) (capacity * dim_));
+    v.reserve((size_t) (capacity * dim_));
     auto apply = [&](const std::string & name, const std::vector<float> & in, std::vector<float> & out) {
         linears_.apply_into(name, in, rows_all, out);
     };
@@ -241,23 +249,25 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
             heads_of(&k[(size_t) (r * dim_)], r % s, k_norm);
         });
         const bool scaling = i < scale.layers && scale.factor != 1;
-        for (int64_t br = 0; br < nb; br++) {
-            keys.assign(k.begin() + br * s * dim_, k.begin() + (br + 1) * s * dim_);
-            values.assign(v.begin() + br * s * dim_, v.begin() + (br + 1) * s * dim_);
+        // Consume branches from the end so their conditions can overwrite only keys and values already used.
+        for (int64_t br = nb - 1; br >= 0; br--) {
+            const size_t start = (size_t) (br * s * dim_);
+            k.resize(start + s * dim_);
+            v.resize(k.size());
             for (int section : sections[(size_t) br]) {
-                const size_t from = keys.size();
-                keys.insert(keys.end(), pb.k[section].begin(), pb.k[section].end());
-                values.insert(values.end(), pb.v[section].begin(), pb.v[section].end());
+                const size_t from = k.size();
+                k.insert(k.end(), pb.k[section].begin(), pb.k[section].end());
+                v.insert(v.end(), pb.v[section].begin(), pb.v[section].end());
                 if (scaling && (section == Prepared::Speaker || section == Prepared::SpeakerNoise)) {
-                    for (size_t e = from; e < keys.size(); e++) {
-                        keys[e] *= scale.factor;
-                        values[e] *= scale.factor;
+                    for (size_t e = from; e < k.size(); e++) {
+                        k[e] *= scale.factor;
+                        v[e] *= scale.factor;
                     }
                 }
             }
-            count_macs(2.0 * s * (double) keys.size());
-            k_.attention(&q[(size_t) (br * s * dim_)], s, keys.data(), values.data(), (int64_t) keys.size() / dim_, heads_, head_dim,
-                         attention_scale, &y[(size_t) (br * s * dim_)]);
+            const int64_t tokens = (int64_t) (k.size() - start) / dim_;
+            count_macs(2.0 * s * tokens * dim_);
+            k_.attention(q.data() + start, s, k.data() + start, v.data() + start, tokens, heads_, head_dim, attention_scale, y.data() + start);
         }
         apply(b + "attn_gate", h, k);
         k_.sigmoid_gate(y.data(), k.data(), (int64_t) y.size());

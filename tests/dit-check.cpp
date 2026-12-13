@@ -7,6 +7,7 @@
 //
 // usage: dit-check <model.gguf> <dump dir>...
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +31,27 @@ void condition(const std::string & path, std::vector<float> & rows, int64_t & to
     const Npy n = read_npy(path);
     rows = n.data;
     tokens = n.shape[0];
+}
+
+// MF's dumps have only one branch. Batch different lengths of context to catch a branch overwriting another's
+// latent keys, even when the first branch's conditions extend past all the others.
+bool check_branches(Dit & dit, const Dit::Prepared & p, const std::vector<float> & x, int64_t frames, float t, float delta) {
+    std::vector<Branch> branches(3);
+    branches[1].text = false;
+    branches[2].speaker = Branch::Speaker::Left;
+    branches[2].style = false;
+    const SpeakerScale scale{0.75f, 2};
+    const int64_t n = std::min<int64_t>(frames, 5);
+    const std::vector<float> input(x.begin(), x.begin() + n * (x.size() / frames));
+    const auto batch = dit.velocity(input, n, t, delta, p, branches, scale);
+    for (size_t i = 0; i < branches.size(); i++) {
+        const auto one = dit.velocity(input, n, t, delta, p, {branches[i]}, scale);
+        if (!std::equal(one.begin(), one.end(), batch.begin() + i * one.size())) {
+            std::printf("  branch %zu differs from its separate pass\n", i);
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -96,6 +118,7 @@ int main(int argc, char ** argv) {
                 const double dc = snr(cond.data(), conds.data.data() + k * cond.size(), cond.size());
                 const std::vector<float> x(k == 0 ? noise.data.begin() : xs.data.begin() + (k - 1) * n,
                                            k == 0 ? noise.data.end() : xs.data.begin() + k * n);
+                if (k == 0 && dit.meanflow() && s > 0) ok = check_branches(dit, p, x, s, t, delta) && ok;
                 std::vector<float> truncated = x;
                 if (k == 0 && g.truncation) {
                     for (float & v : truncated) v *= *g.truncation;

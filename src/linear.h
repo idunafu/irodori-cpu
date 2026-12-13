@@ -42,13 +42,17 @@ private:
 
 std::vector<float> to_f32(const Tensor & t);
 
-/** Each row of x[rows, n] divided by its root mean square, as ggml_rms_norm, the sum in double. */
+/** The inverse RMS of one row, with ggml_rms_norm's sum in double. */
+inline float rms_scale(const float * x, int64_t n, float eps) {
+    double sum = 0;
+    for (int64_t i = 0; i < n; i++) sum += (double) x[i] * x[i];
+    return 1.0f / std::sqrt((float) (sum / n) + eps);
+}
+
 inline void rms_norm(float * x, int64_t rows, int64_t n, float eps) {
     for (int64_t r = 0; r < rows; r++) {
         float * xr = x + r * n;
-        double sum = 0;
-        for (int64_t i = 0; i < n; i++) sum += (double) xr[i] * xr[i];
-        const float scale = 1.0f / std::sqrt((float) (sum / n) + eps);
+        const float scale = rms_scale(xr, n, eps);
         for (int64_t i = 0; i < n; i++) xr[i] *= scale;
     }
 }
