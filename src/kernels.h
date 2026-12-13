@@ -71,6 +71,13 @@ struct LinearOut {
     float * y;
 };
 
+/** Per-row RMSNorm followed by AdaLN modulation: (x[r, i] * inv_rms(x[r])) * (scale[i] + 1) + shift[i]. */
+struct RmsModulate {
+    float eps;
+    const float * shift;
+    const float * scale;
+};
+
 /*
  * Activations are time-major: a [T, C] array holds frame t's C channels at x + t * C.
  */
@@ -83,8 +90,12 @@ struct Kernels {
     /** y[T, out] = conv1d(x[T, in]) + bias, width k, dilation d, zero padding (k - 1) d / 2 on each side; k = 1 is a linear layer. */
     void (*conv1d)(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y);
 
-    /** y_i[T, out_i] = x[T, in] W_i^T + bias_i for i < n, sharing one input rounding pass and one parallel dispatch. */
-    void (*linear_group)(const float * x, int64_t t, const LinearOut * outs, int n);
+    /**
+     * y_i[T, out_i] = x[T, in] W_i^T + bias_i for i < n, sharing one input rounding pass and one parallel dispatch.
+     * When `mod` is non-null, RMSNorm + modulation is applied first: in float32 into `work` [T, in] (if provided),
+     * or fused into the input rounding pass at BF16/int8 (leaving `work` untouched).
+     */
+    void (*linear_group)(const float * x, int64_t t, const LinearOut * outs, int n, const RmsModulate * mod, float * work);
 
     /** y[T * s, out] = the transposed convolution of x[T, in] of width 2s, stride s and padding s / 2, plus bias. */
     void (*conv_transpose)(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y);

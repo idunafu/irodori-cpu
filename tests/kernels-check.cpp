@@ -204,8 +204,9 @@ int main() {
             }
 
             // linear_group sharing one input across three layers must match individual conv1d calls to the bit.
-            {
-                const int64_t t = 37, in = 96;
+            for (int64_t in : {int64_t{96}, int64_t{65}}) {
+                if (type == DType::Q8_0 && in % kQ8Block != 0) continue;
+                const int64_t t = 37;
                 const Format f = format_for(p, type, "weight");
                 const int64_t outs_dim[3] = {96, 65, 33};
                 std::vector<Weight> gw;
@@ -223,15 +224,26 @@ int main() {
                 }
                 std::vector<float> gx((size_t) (t * in));
                 for (float & v : gx) v = unit(g);
-                fast.linear_group(gx.data(), t, louts, 3);
+                fast.linear_group(gx.data(), t, louts, 3, nullptr, nullptr);
                 bool same = true;
                 for (int i = 0; i < 3; i++) {
                     fast.conv1d(gx.data(), t, gp[i], gb[i].data(), 1, gy_sep[i].data());
                     same = same && std::equal(gy_group[i].begin(), gy_group[i].end(), gy_sep[i].begin());
                 }
+                // Fused RmsModulate + linear_group must also match rms_norm_modulate followed by conv1d to the bit.
+                std::vector<float> shift((size_t) in), scale((size_t) in), gh(gx.size()), work(gx.size());
+                for (float & v : shift) v = 0.2f * unit(g);
+                for (float & v : scale) v = 0.2f * unit(g);
+                const RmsModulate mod{1e-6f, shift.data(), scale.data()};
+                fast.linear_group(gx.data(), t, louts, 3, &mod, work.data());
+                fast.rms_norm_modulate(gx.data(), t, in, mod.eps, mod.shift, mod.scale, gh.data());
+                for (int i = 0; i < 3; i++) {
+                    fast.conv1d(gh.data(), t, gp[i], gb[i].data(), 1, gy_sep[i].data());
+                    same = same && std::equal(gy_group[i].begin(), gy_group[i].end(), gy_sep[i].begin());
+                }
                 ok = ok && same;
-                std::printf("%-5s from %-4s linear_group   %s\n", precision_name(p),
-                            type == DType::F32 ? "F32" : type == DType::F16 ? "F16" : "Q8_0",
+                std::printf("%-5s from %-4s linear_group %-2lld %s\n", precision_name(p),
+                            type == DType::F32 ? "F32" : type == DType::F16 ? "F16" : "Q8_0", (long long) in,
                             same ? "ok     equal to separate calls" : "FAILED differs from separate calls");
             }
 

@@ -23,6 +23,7 @@ namespace irodori {
 namespace {
 
 using avx512::lanes;
+using avx512::rms_scale;
 
 constexpr int64_t kChunk = 96;
 
@@ -65,38 +66,6 @@ void swiglu(float * a, const float * b, int64_t n) {
 void sigmoid_gate(float * y, const float * g, int64_t n) {
     elementwise(n, [&](int64_t i, __mmask16 m) {
         _mm512_mask_storeu_ps(y + i, m, _mm512_mul_ps(_mm512_maskz_loadu_ps(m, y + i), sigmoid_ps(_mm512_maskz_loadu_ps(m, g + i))));
-    });
-}
-
-inline float rms_scale(const float * x, int64_t n, float eps) {
-    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
-    int64_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        const __m512d a = _mm512_cvtps_pd(_mm256_loadu_ps(x + i));
-        const __m512d b = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8));
-        s0 = _mm512_fmadd_pd(a, a, s0);
-        s1 = _mm512_fmadd_pd(b, b, s1);
-    }
-    double sum = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
-    for (; i < n; i++) sum += (double) x[i] * x[i];
-    return 1.0f / std::sqrt((float) (sum / (double) n) + eps);
-}
-
-void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y) {
-    const __m512 one = _mm512_set1_ps(1.0f);
-    parallel_for((rows + 15) / 16, [&](int64_t c) {
-        for (int64_t r = c * 16; r < std::min(rows, c * 16 + 16); r++) {
-            const float * xr = x + r * dim;
-            float * yr = y + r * dim;
-            const __m512 norm = _mm512_set1_ps(rms_scale(xr, dim, eps));
-            for (int64_t i = 0; i < dim; i += 16) {
-                const __mmask16 m = lanes(dim - i);
-                const __m512 xv = _mm512_maskz_loadu_ps(m, xr + i);
-                const __m512 sv = _mm512_add_ps(_mm512_maskz_loadu_ps(m, scale + i), one);
-                const __m512 sh = _mm512_maskz_loadu_ps(m, shift + i);
-                _mm512_mask_storeu_ps(yr + i, m, _mm512_fmadd_ps(_mm512_mul_ps(xv, norm), sv, sh));
-            }
-        }
     });
 }
 
@@ -268,13 +237,31 @@ void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha
     });
 }
 
+void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    parallel_for((rows + 15) / 16, [&](int64_t c) {
+        for (int64_t r = c * 16; r < std::min(rows, c * 16 + 16); r++) {
+            const float * xr = x + r * dim;
+            float * yr = y + r * dim;
+            const __m512 norm = _mm512_set1_ps(rms_scale(xr, dim, eps));
+            for (int64_t i = 0; i < dim; i += 16) {
+                const __mmask16 m = lanes(dim - i);
+                const __m512 xv = _mm512_maskz_loadu_ps(m, xr + i);
+                const __m512 sv = _mm512_add_ps(_mm512_maskz_loadu_ps(m, scale + i), one);
+                const __m512 sh = _mm512_maskz_loadu_ps(m, shift + i);
+                _mm512_mask_storeu_ps(yr + i, m, _mm512_fmadd_ps(_mm512_mul_ps(xv, norm), sv, sh));
+            }
+        }
+    });
+}
+
 }  // namespace avx512
 
 const Kernels & avx512_kernels() {
     static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::linear_group,
                            avx512::conv_transpose, avx512::snake, avx512::snake_conv1d, avx512::snake_conv_transpose,
-                           avx512::residual_units, attention, swiglu, sigmoid_gate, rms_norm_modulate, qk_norm_rope,
-                           add_gated};
+                           avx512::residual_units, attention, swiglu, sigmoid_gate, avx512::rms_norm_modulate,
+                           qk_norm_rope, add_gated};
     return k;
 }
 

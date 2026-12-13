@@ -49,9 +49,9 @@ Kernels instrument() {
         const double seconds = elapsed(start);
         record(shape(w.k == 1 ? "linear " : "conv ", w), seconds, (double) t * w.in * w.out * w.k);
     };
-    k.linear_group = [](auto x, auto t, auto outs, auto n) {
+    k.linear_group = [](auto x, auto t, auto outs, auto n, auto mod, auto work) {
         const auto start = Clock::now();
-        original.linear_group(x, t, outs, n);
+        original.linear_group(x, t, outs, n, mod, work);
         const double seconds = elapsed(start);
         if (n <= 0) return;
         double macs = 0;
@@ -60,7 +60,8 @@ Kernels instrument() {
             macs += (double) t * outs[i].w->in * outs[i].w->out;
             out_total += outs[i].w->out;
         }
-        record("group " + std::to_string(n) + "x " + std::to_string(outs[0].w->in) + "x" + std::to_string(out_total), seconds, macs);
+        const std::string tag = mod ? "mod_group " : "group ";
+        record(tag + std::to_string(n) + "x " + std::to_string(outs[0].w->in) + "x" + std::to_string(out_total), seconds, macs);
     };
     k.snake_conv_transpose = [](auto x, auto t, auto & s, auto work, auto & w, auto b, auto stride, auto y) {
         const auto start = Clock::now();

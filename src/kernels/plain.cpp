@@ -146,8 +146,22 @@ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, in
     }
 }
 
-void linear_group(const float * x, int64_t t, const LinearOut * outs, int n) {
-    for (int i = 0; i < n; i++) conv1d(x, t, *outs[i].w, outs[i].bias, 1, outs[i].y);
+void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y);
+
+void linear_group(const float * x, int64_t t, const LinearOut * outs, int n, const RmsModulate * mod, float * work) {
+    if (n <= 0) return;
+    const float * src = x;
+    std::vector<float> tmp;
+    if (mod) {
+        const int64_t in = outs[0].w->in;
+        if (!work) {
+            tmp.resize((size_t) (t * in));
+            work = tmp.data();
+        }
+        rms_norm_modulate(x, t, in, mod->eps, mod->shift, mod->scale, work);
+        src = work;
+    }
+    for (int i = 0; i < n; i++) conv1d(src, t, *outs[i].w, outs[i].bias, 1, outs[i].y);
 }
 
 void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y) {

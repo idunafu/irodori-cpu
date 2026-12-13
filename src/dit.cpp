@@ -206,7 +206,6 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
     for (int64_t b = 1; b < nb; b++) std::copy_n(x.begin(), s * dim_, x.begin() + b * s * dim_);
     auto & y = buf_y_, & h = buf_h_, & q = buf_q_, & k = buf_k_, & v = buf_v_, & g = buf_g_, & a = buf_a_, & u = buf_u_;
     y.resize(x.size());
-    h.resize(x.size());
     k.reserve((size_t) (capacity * dim_));
     v.reserve((size_t) (capacity * dim_));
     auto apply = [&](const std::string & name, const std::vector<float> & in, std::vector<float> & out) {
@@ -216,8 +215,9 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         const std::string b = "dit.blk." + std::to_string(i) + ".";
         const Modulation & m = mods[(size_t) i];
         const Prepared::Block & pb = p.blocks[(size_t) i];
-        k_.rms_norm_modulate(x.data(), rows_all, dim_, eps_, m.attn_shift.data(), m.attn_scale.data(), h.data());
-        linears_.apply_group(h, rows_all, {{b + "attn_q", &q}, {b + "attn_k", &k}, {b + "attn_v", &v}, {b + "attn_gate", &g}});
+        const RmsModulate attn_mod{eps_, m.attn_shift.data(), m.attn_scale.data()};
+        linears_.apply_group(x, rows_all, {{b + "attn_q", &q}, {b + "attn_k", &k}, {b + "attn_v", &v}, {b + "attn_gate", &g}},
+                             &attn_mod, &h);
         const float * q_norm = m_.tensor(b + "q_norm").f32(), * k_norm = m_.tensor(b + "k_norm").f32();
         k_.qk_norm_rope(q.data(), k.data(), rows_all, s, heads_, half, head_dim, eps_, q_norm, k_norm, rope_.data());
         const bool scaling = i < scale.layers && scale.factor != 1;
@@ -245,8 +245,8 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         apply(b + "attn_o", y, q);
         k_.add_gated(x.data(), q.data(), m.attn_gate.data(), rows_all, dim_);
 
-        k_.rms_norm_modulate(x.data(), rows_all, dim_, eps_, m.ffn_shift.data(), m.ffn_scale.data(), h.data());
-        linears_.apply_group(h, rows_all, {{b + "ffn_gate", &a}, {b + "ffn_up", &u}});
+        const RmsModulate ffn_mod{eps_, m.ffn_shift.data(), m.ffn_scale.data()};
+        linears_.apply_group(x, rows_all, {{b + "ffn_gate", &a}, {b + "ffn_up", &u}}, &ffn_mod, &h);
         k_.swiglu(a.data(), u.data(), (int64_t) a.size());
         apply(b + "ffn_down", a, q);
         k_.add_gated(x.data(), q.data(), m.ffn_gate.data(), rows_all, dim_);
