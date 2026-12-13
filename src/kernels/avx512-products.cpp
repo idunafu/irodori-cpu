@@ -375,20 +375,36 @@ void run(const std::vector<Product> & ps) {
         const Product * p;
         int64_t r_begin, r_end, t_begin, t_end;
     };
-    int64_t chunks = 0, bytes = 0;
+    int64_t chunks = 0, bytes = 0, total_ot = 0;
+    bool all_linear_short = !ps.empty();
     for (const Product & p : ps) {
         chunks += (p.rows + kChunk - 1) / kChunk;
         bytes = std::max(bytes, row_bytes(*p.w));
+        total_ot += output_tiles(*p.w);
+        if (p.n_terms != 1 || p.rows > 512) all_linear_short = false;
     }
     // Enough jobs for every thread to take several, when the rows alone are too few.
     const int64_t want = 8 * (int64_t) threads();
     std::vector<Job> jobs;
-    for (const Product & p : ps) {
-        const int64_t ot = output_tiles(*p.w);
-        const int64_t groups = std::max<int64_t>(1, std::min<int64_t>(ot, (want + chunks - 1) / std::max<int64_t>(chunks, 1)));
-        const int64_t per = (ot + groups - 1) / groups;
-        for (int64_t r = 0; r < p.rows; r += kChunk) {
-            for (int64_t t = 0; t < ot; t += per) jobs.push_back({&p, r, std::min(p.rows, r + kChunk), t, std::min(ot, t + per)});
+    // For linear layers with moderate row counts and enough output tiles, partition along output columns only so each
+    // weight panel is streamed once across all rows instead of once per kChunk.
+    if (all_linear_short && total_ot >= 2 * (int64_t) threads()) {
+        for (const Product & p : ps) {
+            const int64_t ot = output_tiles(*p.w);
+            const int64_t groups = std::max<int64_t>(1, std::min<int64_t>(ot, (want * ot + total_ot - 1) / total_ot));
+            for (int64_t g = 0; g < groups; g++) {
+                const int64_t t0 = g * ot / groups, t1 = (g + 1) * ot / groups;
+                if (t0 < t1) jobs.push_back({&p, 0, p.rows, t0, t1});
+            }
+        }
+    } else {
+        for (const Product & p : ps) {
+            const int64_t ot = output_tiles(*p.w);
+            const int64_t groups = std::max<int64_t>(1, std::min<int64_t>(ot, (want + chunks - 1) / std::max<int64_t>(chunks, 1)));
+            const int64_t per = (ot + groups - 1) / groups;
+            for (int64_t r = 0; r < p.rows; r += kChunk) {
+                for (int64_t t = 0; t < ot; t += per) jobs.push_back({&p, r, std::min(p.rows, r + kChunk), t, std::min(ot, t + per)});
+            }
         }
     }
     const std::vector<uint8_t> zeros((size_t) bytes, 0);
