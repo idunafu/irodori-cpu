@@ -85,13 +85,15 @@ Muse. Earlier versions of the model are not read.
   `encoder-check` (the loudness and the encoder against a reference's dumps), each
   `<model.gguf> <dump dir>...`, with the plain kernels under `IRODORI_KERNELS=plain` and at a precision under
   `IRODORI_PRECISION=bf16` or `int8`; `tests/meta.h` reads a dump's `meta.json` and `tests/bounds.h` holds each
-  precision's bounds. `kernels-check` compares the CPU's kernels with the plain ones at every precision and weight type.
+  precision's bounds. `kernels-check` compares the CPU's products with the plain ones at every precision and weight type,
+  checks the fused residual units against their parts and compares attention at every supported head width.
 - `tools/gguf-dump`: a GGUF file's keys and tensors.
 - `skills/`: the agent skills; `.claude/skills` and `.agents/skills` link to it.
 - `bench/`: measurements: `speechcpp-baseline.sh` (speech.cpp's worker on v5-Small-MF), `small-runs.sh` (v5-Small
   against speech.cpp's worker, and v5-Small-MF again), `muse-worker.sh` (this worker on Muse's VM),
   `worker-bench.py` (a worker given one request after another, summing its stages), `timed.py` (wall time, peak memory and
   steal), `peak.cpp` (the host's FMA, vdpbf16ps, vpdpbusd and memory peaks), `share.py` (each stage's share of them),
+  `attention.cpp` (`build/attention-bench [threads]`, the DiT's float32 attention without a model),
   `cer.py` (the CER of a worker's speech on speech-bench's sentences, heard by qwen3-asr-1.7b) and `precision-runs.sh`
   (every precision's speed, memory and CER).
 
@@ -574,8 +576,80 @@ development machine (2026-12-12): the median F0 and spectral centroid of the voi
 The caption sets the kind of voice, and the seed moves its pitch by about 15% and its timbre, so candidates differ
 within the caption. A voice file from one 12.04 s candidate is 39,168 bytes.
 
+### AVX-512 packing and attention on Xeon w5-3423
+
+The baseline was 0a6682b and the change 36df1b7 (2026-12-14, Intel Xeon w5-3423, booted 2026-12-11 14:33 JST,
+GCC 16.2.1, Release, AVX-512F/BW/VL, FMA, BF16 and VNNI). Runs alternated on the same boot. The worker ran
+v5-Small-MF at four steps with F16 at f32 and bf16 and Q8_0 at int8. Its reference was the sentence of
+`speechcpp-baseline.sh` made with 0a6682b's `say --voice none --seed 3` and `voice` on Q8_0. Four threads ran on
+CPUs 4 to 7, two on 8 and 9 under a user scope with `CPUQuota=150%`. Steal was 0%.
+
+With the files in the page cache, time to the worker's ready line on four threads, medians of four rounds,
+including process startup and packing all weights needed at load.
+
+| Precision | Before | After | Peak RSS before / after |
+|---|---|---|---|
+| f32 | 0.923 s | 0.383 s | 3,191 / 3,191 MiB |
+| bf16 | 0.865 s | 0.420 s | 3,066 / 3,066 MiB |
+| int8 | 0.552 s | 0.392 s | 2,039 / 2,039 MiB |
+
+Each thread first touches the panels it packs. Zeroing the whole allocation on the caller's thread used to
+write it through once before packing. The F16 weights used at f32 are transposed eight channels by eight inputs
+at a time. At bf16, weights and activations use vcvtneps2bf16 with the same rounding as `bf16_bits`.
+
+The attention kernel transposes keys in groups of 32 and scores 12 queries at a time. Each query broadcast feeds
+two FMAs. Six queries share each load of a 64-element value vector. A thread keeps its buffers between heads.
+The DiT also reuses the linear layers' output buffers within a step. With 401 frames and four threads, the median
+time per step outside the linear products and attention fell from 59.0 to 38.8 ms at f32 and from 52.7 to 37.6 ms
+at int8 in 14 alternating pairs on a trial build. A wider output tile in the codec's f32 products helped some
+individual shapes, but 48, 64 and 96 channels all lost to 32 over a whole decode.
+
+`build/attention-bench 4`, mean milliseconds per call over 75 calls after warmup, medians of five alternating
+rounds with the same harness linked against each library. The DiT has 20 heads of width 64. The shortest case
+varied more than the difference. Peak RSS for this test alone went from 18 to 19 MiB.
+
+| Queries | Keys | Before | After |
+|---|---|---|---|
+| 137 | 228 | 0.6185 | 0.6033 |
+| 345 | 436 | 2.5785 | 2.0501 |
+| 600 | 691 | 6.3786 | 5.1763 |
+
+`bench/worker-bench.py` under `bench/timed.py`, medians of three alternating rounds. The 20 sentences of
+`speechcpp-baseline.sh` gave 141.7 seconds of speech with this reference. The shorter runs used sentences 2,
+3 and 19 (16.1 seconds). RTFx excludes load. Sampling is seconds summed over sentences.
+
+| Precision, threads | Sentences | RTFx before | RTFx after | Sampling before | Sampling after | Peak RSS before / after |
+|---|---|---|---|---|---|---|
+| f32, 4 | 20 | 2.943 | 3.030 | 21.04 | 19.74 | 3,191 / 3,191 MiB |
+| bf16, 4 | 3 | 1.828 | 1.794 | 3.43 | 3.43 | 3,066 / 3,066 MiB |
+| int8, 4 | 3 | 6.347 | 6.659 | 1.12 | 0.98 | 2,039 / 2,039 MiB |
+| f32, 2 | 3 | 1.156 | 1.166 | 5.59 | 5.37 | 3,191 / 3,191 MiB |
+| int8, 2 | 3 | 3.050 | 3.179 | 1.96 | 1.78 | 2,039 / 2,040 MiB |
+
+On four threads the f32 runs gave 2.871 to 2.970 RTFx before and 3.029 to 3.034 after, with the codec nearly
+unchanged at 25.77 and 25.63 s. The bf16 runs ranged from 1.754 to 1.944 before and 1.753 to 1.867 after,
+so the small drop in the median was within the spread, as was the gain at f32 on two threads.
+In isolation, changing only how the codec rounds its activations to bf16 gave the same samples bit for bit
+and reduced the median decode time from 0.517 to 0.478 s in 16 alternating pairs on the same 36-frame latent
+(four threads, peak 496 MiB). On 192-channel rows the conversion itself took 0.134 ns per value against 0.204
+on one thread. Both implementations matched `bf16_bits` on over 120,000 random float bit patterns.
+
+The best four-thread results of seven `build/peak 4` runs were 859 GFLOPS for FMA, 290 for vdpbf16ps, 2,122
+G ops/s for vpdpbusd and 42.8 GB/s for reads. The short FMA probe varied from 524 to 859 GFLOPS. Against
+the highest value, f32 sampling went from 43.6% to 46.4% of peak and the codec from 70.2% to 70.6%.
+
+The AVX-512 text, voice, encoder, DiT, codec and synthesis checks passed on fresh dumps from speech.cpp 3df264c's
+`dump.py` with seed 0, “はい。” without a reference and “[笑い]こんにちは。” with a 1.92 s reference and the
+instruction “明るく”. F32's codec gave 114.7 and 115.6 dB and the synthesis 54.4 and 48.2 dB. A seeded `say`
+with the benchmark voice gave the same WAVE bytes as 0a6682b at all three precisions. The 48 product and residual
+cases and 48 attention cases passed in Release, Debug and Clang's address and undefined behavior sanitizers.
+
 ### Open questions
 
+- On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
+  against the official waveform, below the 0 dB bound. Its DiT and codec checks passed individually. The
+  same check with the reference and tags gave 7.0 dB. Both plain syntheses were bit identical to 0a6682b
+  before conversion to PCM. The AVX-512 int8 syntheses gave 2.6 and 6.2 dB. The bound is unchanged.
 - f32 became 1.5% slower than cf00caf during the cleanup before the precisions (above); the cause is not found.
 - int8's products ran at 29 to 46% of vpdpbusd's peak with a scale for each block, before the codec's units were
   fused and the scales went to rows; bf16's at 43 to 66% of vdpbf16ps's (above). Neither is measured again.
