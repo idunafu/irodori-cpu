@@ -24,9 +24,10 @@ public:
     /** Same product into a reusable output buffer, separate from x. */
     void apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const;
 
-    /** Several linear layers sharing one input x[rows, in], rounding x once and dispatching together. */
+    /** Several linear layers sharing one input x[rows, in], optionally fused with RMSNorm + AdaLN modulation. */
     void apply_group(const std::vector<float> & x, int64_t rows,
-                     std::initializer_list<std::pair<std::string, std::vector<float> *>> targets) const;
+                     std::initializer_list<std::pair<std::string, std::vector<float> *>> targets,
+                     const RmsModulate * mod = nullptr, std::vector<float> * work = nullptr) const;
 
     int64_t out(const std::string & weight) const { return get(weight).out; }
 

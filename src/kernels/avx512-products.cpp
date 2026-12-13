@@ -50,22 +50,6 @@ struct Product {
     int64_t y_from = 0;  // the row y begins at
 };
 
-/** bf16_bits() of 16 values: the same integer rounding, a denormal to a signed zero and a NaN kept quiet. */
-__m256i bf16_16(__m512 v) {
-    const __m512i u = _mm512_castps_si512(v);
-    const __m512i rounded = _mm512_srli_epi32(
-        _mm512_add_epi32(_mm512_add_epi32(u, _mm512_set1_epi32(0x7fff)), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))), 16);
-    const __m512i abs = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
-    const __m512i sign = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x8000));
-    const __mmask16 denormal = _mm512_cmpeq_epi32_mask(_mm512_and_si512(u, _mm512_set1_epi32(0x7f800000)), _mm512_setzero_si512());
-    const __mmask16 nan = _mm512_cmpgt_epi32_mask(abs, _mm512_set1_epi32(0x7f800000));
-    __m512i out = _mm512_mask_mov_epi32(rounded, denormal, sign);
-    out = _mm512_mask_mov_epi32(out, nan, _mm512_or_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(0x40)));
-    return _mm512_cvtepi32_epi16(out);
-}
-
-__mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
-
 /** Storage kept for the thread and grown as needed, left uninitialized. */
 template <typename T> class Scratch {
 public:
@@ -89,34 +73,7 @@ private:
 thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
 thread_local Scratch<float> t_scales[2];
-
-/**
- * A row of a product's input in the weight's format, by the same rounding as numeric.h's, so that the plain kernels
- * multiply the same values: BF16 pairs into bf16[even(in)], or int8 offset to unsigned into u8, padded with zeros to
- * whole blocks, and its scale into *scale.
- */
-void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8, float * scale) {
-    const int64_t in = w.in;
-    if (w.format == Format::BF16) {
-        int64_t i = 0;
-        for (; i + 16 <= in; i += 16) _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), bf16_16(_mm512_loadu_ps(xr + i)));
-        for (; i < in; i++) bf16[i] = bf16_bits(xr[i]);
-        if (even(in) > in) bf16[in] = 0;
-        return;
-    }
-    __m512 most = _mm512_setzero_ps();
-    for (int64_t i = 0; i < in; i += 16) most = _mm512_max_ps(most, _mm512_abs_ps(_mm512_maskz_loadu_ps(lanes(in - i), xr + i)));
-    const float m = _mm512_reduce_max_ps(most);
-    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
-    // vpdpbusd multiplies unsigned bytes: q + 128, whose extra 128 times the weights' sum is taken off.
-    const __m128i offset = _mm_set1_epi8((char) 0x80);
-    for (int64_t i = 0; i < blocks(in) * kBlock; i += 16) {
-        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - i), xr + i);
-        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
-    }
-    *scale = m / 127.0f;
-}
+thread_local Scratch<float> t_pre_row;
 
 bool rounds_input(const Packed & w) { return w.format == Format::BF16 || w.format == Format::Int8; }
 
@@ -145,16 +102,24 @@ struct Input {
         }
     }
 
-    Input(const Packed & w, const float * x_in, int64_t t, const Snake * pre = nullptr) : x(x_in) {
+    Input(const Packed & w, const float * x_in, int64_t t, const Snake * pre = nullptr, const RmsModulate * mod = nullptr)
+        : x(x_in) {
         if (!rounds_input(w)) return;
         *this = Input(w, t, 0);
         const int64_t in = w.in;
-        parallel_for((t + kChunk - 1) / kChunk, [&](int64_t c) {
-            // Row r's snake goes through the chunk's buffer.
-            const std::unique_ptr<float[]> snaked(pre ? new float[(size_t) in] : nullptr);
-            for (int64_t r = c * kChunk; r < std::min(t, (c + 1) * kChunk); r++) {
-                if (pre) snake_row(x_in + r * in, snaked.get(), in, *pre);
-                round(w, r, pre ? snaked.get() : x_in + r * in);
+        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(kChunk, (t + 4 * threads() - 1) / (4 * threads())));
+        parallel_for((t + chunk - 1) / chunk, [&](int64_t c) {
+            float * tmp = (pre || (mod && w.format == Format::Int8)) ? t_pre_row.get(in) : nullptr;
+            for (int64_t r = c * chunk; r < std::min(t, (c + 1) * chunk); r++) {
+                if (mod) {
+                    round_modulated_row(w, x_in + r * in, *mod, tmp, bf16 ? bf16 + r * row : nullptr,
+                                        u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
+                } else if (pre) {
+                    snake_row(x_in + r * in, tmp, in, *pre);
+                    round(w, r, tmp);
+                } else {
+                    round(w, r, x_in + r * in);
+                }
             }
         });
     }
@@ -466,9 +431,25 @@ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, in
     convolve(x, t, w, bias, dilation, y, nullptr);
 }
 
-void linear_group(const float * x, int64_t t, const LinearOut * outs, int n) {
+void linear_group(const float * x, int64_t t, const LinearOut * outs, int n, const RmsModulate * mod, float * work) {
     if (n <= 0) return;
-    const Input in(*outs[0].w, x, t);
+    const float * src = x;
+    const RmsModulate * fused_mod = nullptr;
+    std::vector<float> tmp;
+    if (mod) {
+        if (rounds_input(*outs[0].w)) {
+            fused_mod = mod;
+        } else {
+            const int64_t in = outs[0].w->in;
+            if (!work) {
+                tmp.resize((size_t) (t * in));
+                work = tmp.data();
+            }
+            rms_norm_modulate(x, t, in, mod->eps, mod->shift, mod->scale, work);
+            src = work;
+        }
+    }
+    const Input in(*outs[0].w, src, t, nullptr, fused_mod);
     std::vector<Product> ps;
     ps.reserve((size_t) n);
     for (int i = 0; i < n; i++) {

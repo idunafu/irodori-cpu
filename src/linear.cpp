@@ -53,7 +53,8 @@ void Linears::apply_into(const std::string & weight, const std::vector<float> & 
 }
 
 void Linears::apply_group(const std::vector<float> & x, int64_t rows,
-                          std::initializer_list<std::pair<std::string, std::vector<float> *>> targets) const {
+                          std::initializer_list<std::pair<std::string, std::vector<float> *>> targets,
+                          const RmsModulate * mod, std::vector<float> * work) const {
     if (targets.size() == 0) return;
     std::vector<LinearOut> outs;
     outs.reserve(targets.size());
@@ -64,7 +65,12 @@ void Linears::apply_group(const std::vector<float> & x, int64_t rows,
         count_macs((double) rows * l.in * l.out);
         outs.push_back({&l.w, l.bias.data(), y->data()});
     }
-    k_.linear_group(x.data(), rows, outs.data(), (int) outs.size());
+    float * work_ptr = nullptr;
+    if (mod && work && precision_ == Precision::F32) {
+        work->resize(x.size());
+        work_ptr = work->data();
+    }
+    k_.linear_group(x.data(), rows, outs.data(), (int) outs.size(), mod, work_ptr);
 }
 
 }  // namespace irodori
