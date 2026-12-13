@@ -10,9 +10,12 @@
 namespace irodori::avx512 {
 
 // The packed weights' tiles of output channels, which pack() lays out and the products read.
+// int8 uses 48-column tiles (3 ZMM vectors x 8 rows = 24 accumulators) for higher broadcast reuse; F32/F16/BF16 keep 32.
 constexpr int64_t kCols = 32;
+constexpr int64_t kCols8 = 48;
 
 inline int64_t tiles(int64_t out) { return (out + kCols - 1) / kCols; }
+inline int64_t tiles8(int64_t out) { return (out + kCols8 - 1) / kCols8; }
 inline int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }
 inline int64_t even(int64_t in) { return (in + 1) / 2 * 2; }
 

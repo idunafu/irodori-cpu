@@ -64,23 +64,25 @@ float quantize_row(const float * v, int64_t n, int8_t * q, int32_t * sum) {
  * The layouts, so that a tile reads its weights in order, the channels past `out` zero:
  *   F32 and F16: [tap][tile][in][32];
  *   BF16: [tap][tile][in / 2][32][2], an input pair per 32-bit lane as vdpbf16ps takes it, `in` made even;
- *   int8: [tap][tile][block][8][32][4], four inputs per lane as vpdpbusd takes them, `in` padded with zeros to whole
- *   blocks, with a scale and -128 times the sum of the values for each [tap][tile][32].
+ *   int8: [tap][tile][in / 4][48][4], four inputs per lane as vpdpbusd takes them, `in` padded with zeros to whole
+ *   blocks, with a scale and -128 times the sum of the values for each [tap][tile][48].
  */
 void pack(const Source & w, Format format, Packed & p) {
     p.format = format;
     p.in = w.in;
     p.out = w.out;
     p.k = w.k;
-    const int64_t ot = tiles(w.out), in = w.in, nb = blocks(in), in2 = even(in);
+    const int64_t col_tile = format == Format::Int8 ? kCols8 : kCols;
+    const int64_t ot = format == Format::Int8 ? tiles8(w.out) : tiles(w.out);
+    const int64_t in = w.in, nb = blocks(in), in2 = even(in);
     if (format == Format::F32 && w.type != DType::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
     switch (format) {
         case Format::F32: p.store.assign((size_t) (w.k * ot * in * kCols) * 4, 0); break;
         case Format::F16: p.store.assign((size_t) (w.k * ot * in * kCols) * 2, 0); break;
         case Format::BF16: p.store.assign((size_t) (w.k * ot * in2 * kCols) * 2, 0); break;
         case Format::Int8:
-            p.store.assign((size_t) (w.k * ot * nb * kBlock * kCols), 0);
-            p.scales.assign((size_t) (w.k * ot * kCols), 0.0f);
+            p.store.assign((size_t) (w.k * ot * nb * kBlock * kCols8), 0);
+            p.scales.assign((size_t) (w.k * ot * kCols8), 0.0f);
             p.sums.assign(p.scales.size(), 0);
             break;
     }
@@ -92,7 +94,7 @@ void pack(const Source & w, Format format, Packed & p) {
         const int64_t tap = job / ot, tile = job % ot;
         std::vector<float> row((size_t) in);
         std::vector<int8_t> q((size_t) (nb * kBlock));
-        for (int64_t o = tile * kCols; o < std::min(w.out, (tile + 1) * kCols); o++) {
+        for (int64_t o = tile * col_tile; o < std::min(w.out, (tile + 1) * col_tile); o++) {
             if (format == Format::F16 && w.type != DType::F16) {
                 // vcvtps2ph rounds to nearest even and overflows to infinity, as f16_bits does.
                 source_row(w, tap, o, row.data());
@@ -120,11 +122,11 @@ void pack(const Source & w, Format format, Packed & p) {
                 int32_t sum;
                 const float scale = quantize_row(row.data(), in, q.data(), &sum);
                 for (int64_t j = 0; j < nb; j++) {
-                    int8_t * panel = reinterpret_cast<int8_t *>(p.store.data()) + ((tap * ot + tile) * nb + j) * kBlock * kCols;
-                    for (int64_t i = 0; i < kBlock; i += 4) std::memcpy(panel + (i / 4 * kCols + o % kCols) * 4, &q[(size_t) (j * kBlock + i)], 4);
+                    int8_t * panel = reinterpret_cast<int8_t *>(p.store.data()) + ((tap * ot + tile) * nb + j) * kBlock * kCols8;
+                    for (int64_t i = 0; i < kBlock; i += 4) std::memcpy(panel + (i / 4 * kCols8 + o % kCols8) * 4, &q[(size_t) (j * kBlock + i)], 4);
                 }
-                p.scales[(size_t) ((tap * ot + tile) * kCols + o % kCols)] = scale;
-                p.sums[(size_t) ((tap * ot + tile) * kCols + o % kCols)] = -128 * sum;
+                p.scales[(size_t) ((tap * ot + tile) * kCols8 + o % kCols8)] = scale;
+                p.sums[(size_t) ((tap * ot + tile) * kCols8 + o % kCols8)] = -128 * sum;
             }
         }
     });
