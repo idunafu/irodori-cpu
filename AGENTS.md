@@ -749,6 +749,48 @@ checks (`dit-check`, `codec-check`, `synthesis-check`) passed on both MF dumps a
 54.4 / 48.2 dB, bf16 25.6 / 11.4 dB, int8 2.2 / 13.8 dB; f32 seeded WAVE matched 62d7b98 byte for byte; int8 differs
 slightly due to single-rounding FMA in the new AVX-512 DiT norm/RoPE ops).
 
+### Fused DiT modulation, balanced input rounding, zero-copy KV segments, and F32 attention on Xeon w5-3423
+
+Two follow-up commits (`8c2f8f9` and `31245c3`) finished the DiT overhead cleanup and optimized AVX-512 F32 attention:
+
+- **Fused `RmsModulate` + `linear_group` and balanced input rounding (`8c2f8f9`)**: `linear_group` accepts an optional
+  `RmsModulate`, fusing per-row RMSNorm + AdaLN modulation directly into the BF16/int8 input rounding pass (converting
+  to BF16 in registers with zero intermediate writes; tracking `max(|y|)` while writing one L1 row buffer for int8),
+  matching separate calls to the bit. `Input` also scales its row-chunk size dynamically by `4 * threads()` (up to
+  `kChunk = 96`) so moderate DiT frame counts (54–240 rows) keep every worker thread busy instead of leaving threads idle.
+- **AVX-512 F32 attention and zero-copy `KvSegment` (`31245c3`)**: Unrolling `weigh_values`'s epilogue with compile-time
+  bounds eliminated 232 ZMM stack spills emitted by GCC 16; `pack_head_kv` packs keys with 16×16 AVX-512 in-register
+  transposes directly from `KvSegment` slices (applying speaker scaling on the fly and removing per-layer/per-branch
+  `k.insert`/`v.insert` copies in `dit.cpp`); `score_and_weigh` stages pre-scaled queries contiguously in L1.
+
+Alternating measurements (three pairs each) against `12d95bb` on the same Intel Xeon w5-3423 (2026-12-14, booted
+2026-12-11 14:33 JST, kernel 7.3.8-zen1-1-zen, GCC 16.2.1, Release, steal 0%):
+
+- **`attention-bench` (20 heads × dim 64, medians)**:
+  - 4 threads (CPUs 4–7): 137q `0.5397 → 0.4798 ms` (+12.5%, 333 GFLOPS), 345q `2.1134 → 1.9240 ms` (+9.8%, 400
+    GFLOPS), 600q `5.1360 → 4.8062 ms` (+6.9%, 442 GFLOPS).
+  - 8 threads (CPUs 0–7): 137q `0.3873 → 0.3619 ms` (+7.0%, 442 GFLOPS), 345q `1.4225 → 1.3256 ms` (+7.3%, 581
+    GFLOPS), 600q `3.7074 → 3.4506 ms` (+7.4%, 615 GFLOPS).
+- **`stage-profile dit` (4 threads, CPUs 4–7, 240 frames, medians)**:
+  - `int8`: `98.62 → 92.97 ms` (-5.7%; `attention` 17.22→16.22 ms, `other_ms` 1.88→0.49 ms, `rms_norm_modulate` 1.28 ms
+    absorbed into `mod_group`, `linear 3680x1280` 16.22→14.75 ms, `linear 1280x1280` 7.17→6.27 ms).
+  - `f32`: `300.56 → 293.27 ms` (-2.4%); `bf16`: `449.16 → 443.18 ms` (-1.3%).
+- **End-to-end `worker-bench.py` (v5-Small-MF, medians excluding load)**:
+  - `int8`, 4 threads (CPUs 4–7, 20 sentences, 143.3 s): RTFx `8.798 → 9.049` (+2.9%, sampling `6.227 → 5.766 s`, -7.4%,
+    codec flat `8.776 → 8.837 s`, peak RSS 2,042 MiB); all 3 new rounds beat all 3 baseline rounds.
+  - `int8`, 2 threads (CPUs 4–5, 3 sentences, 16.4 s): RTFx `5.796 → 5.845`, sampling `0.999 → 0.955 s` (-4.4%, peak RSS
+    2,042 MiB); short-sentence `say` (54 frames, 4t int8): sampling `0.159 → 0.130 s` (-18.2%).
+- **Verification**: Release, Debug and Clang ASan+UBSan `kernels-check` passed (including multi-segment scaled attention
+  at 127.7–131.6 dB SNR and fused `RmsModulate` `linear_group` bit-equality on `in=96` and odd `in=65`). Official MF
+  dump checks (`dit-check`, `synthesis-check`) passed at `f32`, `bf16`, `int8` and `plain f32` with identical SNR; seeded
+  `say` WAVs matched `12d95bb` byte for byte at both `f32` and `int8`.
+- **Rejected trial — BF16 `vdpbf16ps` attention (`Q*K^T` and `S*V`)**: Tested with 16×16 SIMD BF16 pair transposes and
+  float32 softmax. Unit SNR vs F32 `plain` was 49.0–54.8 dB. At `bf16` both MF dumps passed (`synthesis-check` 33.5 /
+  12.0 dB), but at `int8` `synthesis-check` on `mf-short` fell to `-2.2 dB` (below the 0 dB bound, vs `2.2 dB` with F32
+  attention). On Xeon w5-3423 (Sapphire Rapids), where `vdpbf16ps` peak is under half of F32 FMA peak, BF16 attention
+  was also 1.5–1.8× slower than optimized F32 attention (`attention-bench` 4t: 137q 0.78–1.04 ms, 345q 3.13–4.32 ms, 600q
+  8.41–9.19 ms). Not merged.
+
 ### Open questions
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
