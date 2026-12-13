@@ -63,6 +63,13 @@ struct ResidualUnit {
     const float * bias2;
 };
 
+/** One output of a group of linear layers sharing the same input rows. */
+struct LinearOut {
+    const Packed * w;
+    const float * bias;
+    float * y;
+};
+
 /*
  * Activations are time-major: a [T, C] array holds frame t's C channels at x + t * C.
  */
@@ -74,6 +81,9 @@ struct Kernels {
 
     /** y[T, out] = conv1d(x[T, in]) + bias, width k, dilation d, zero padding (k - 1) d / 2 on each side; k = 1 is a linear layer. */
     void (*conv1d)(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y);
+
+    /** y_i[T, out_i] = x[T, in] W_i^T + bias_i for i < n, sharing one input rounding pass and one parallel dispatch. */
+    void (*linear_group)(const float * x, int64_t t, const LinearOut * outs, int n);
 
     /** y[T * s, out] = the transposed convolution of x[T, in] of width 2s, stride s and padding s / 2, plus bias. */
     void (*conv_transpose)(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y);
@@ -107,6 +117,21 @@ struct Kernels {
     void (*swiglu)(float * a, const float * b, int64_t n);
 
     void (*sigmoid_gate)(float * y, const float * g, int64_t n);
+
+    /** y[r, i] = (x[r, i] * inv_rms(x[r])) * (scale[i] + 1) + shift[i], for r < rows, i < dim. */
+    void (*rms_norm_modulate)(const float * x, int64_t rows, int64_t dim, float eps, const float * shift,
+                              const float * scale, float * y);
+
+    /**
+     * Per-head RMSNorm, channel weight, and neighbouring-pair RoPE on the first `rope_heads` heads of q (and k if
+     * non-null), with frame index r % frames and interleaved cos/sin pairs rope[(r % frames) * head_dim].
+     */
+    void (*qk_norm_rope)(float * q, float * k, int64_t rows, int64_t frames, int64_t heads, int64_t rope_heads,
+                         int64_t head_dim, float eps, const float * q_weight, const float * k_weight,
+                         const float * rope);
+
+    /** x[r, i] += d[r, i] * gate[i], for r < rows, i < dim. */
+    void (*add_gated)(float * x, const float * d, const float * gate, int64_t rows, int64_t dim);
 };
 
 const Kernels & plain_kernels();

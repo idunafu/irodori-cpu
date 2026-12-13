@@ -57,6 +57,58 @@ Weight weight(DType type, int64_t in, int64_t out, int64_t k, std::mt19937 & g) 
     return w;
 }
 
+bool check_dit_ops(const Kernels & fast, const Kernels & plain) {
+    std::mt19937 g(19);
+    std::normal_distribution<float> unit(0.0f, 1.0f);
+    bool ok = true;
+    // Include non-multiple-of-16 dimensions to exercise masked tails alongside DiT's 1280 and 64.
+    for (int64_t dim : {1280, 70, 18}) {
+        const int64_t rows = 23;
+        std::vector<float> x(rows * dim), shift(dim), scale(dim), d(rows * dim), gate(dim), ya(rows * dim), yb(rows * dim);
+        for (auto * a : {&x, &shift, &scale, &d, &gate}) {
+            for (float & v : *a) v = unit(g);
+        }
+        fast.rms_norm_modulate(x.data(), rows, dim, 1e-6f, shift.data(), scale.data(), ya.data());
+        plain.rms_norm_modulate(x.data(), rows, dim, 1e-6f, shift.data(), scale.data(), yb.data());
+        const double dm = snr(ya, yb);
+        if (!(dm >= 120)) {
+            std::printf("rms_norm_modulate dim %lld FAILED SNR %.1f dB\n", (long long) dim, dm);
+            ok = false;
+        }
+        std::vector<float> xa = x, xb = x;
+        fast.add_gated(xa.data(), d.data(), gate.data(), rows, dim);
+        plain.add_gated(xb.data(), d.data(), gate.data(), rows, dim);
+        const double dg = snr(xa, xb);
+        if (!(dg >= 120)) {
+            std::printf("add_gated dim %lld FAILED SNR %.1f dB\n", (long long) dim, dg);
+            ok = false;
+        }
+    }
+    for (auto [heads, rope_heads, head_dim] : {std::tuple{20, 10, 64}, std::tuple{6, 6, 36}, std::tuple{4, 2, 18}}) {
+        const int64_t frames = 7, rows = 2 * frames, dim = heads * head_dim;
+        std::vector<float> q(rows * dim), k(rows * dim), qw(dim), kw(dim), rope(frames * head_dim);
+        for (auto * a : {&q, &k, &qw, &kw}) {
+            for (float & v : *a) v = unit(g);
+        }
+        for (int64_t f = 0; f < frames; f++) {
+            for (int64_t j = 0; j < head_dim / 2; j++) {
+                const float angle = 0.37f * (float) (f + 1) * (float) (j + 1);
+                rope[f * head_dim + 2 * j] = std::cos(angle);
+                rope[f * head_dim + 2 * j + 1] = std::sin(angle);
+            }
+        }
+        std::vector<float> qa = q, qb = q, ka = k, kb = k;
+        fast.qk_norm_rope(qa.data(), ka.data(), rows, frames, heads, rope_heads, head_dim, 1e-6f, qw.data(), kw.data(), rope.data());
+        plain.qk_norm_rope(qb.data(), kb.data(), rows, frames, heads, rope_heads, head_dim, 1e-6f, qw.data(), kw.data(), rope.data());
+        const double dq = snr(qa, qb), dk = snr(ka, kb);
+        if (!(dq >= 120 && dk >= 120)) {
+            std::printf("qk_norm_rope %dx%d FAILED SNR %.1f / %.1f dB\n", heads, head_dim, dq, dk);
+            ok = false;
+        }
+    }
+    std::printf("dit ops %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
 }  // namespace
 
 int main() {
@@ -77,6 +129,7 @@ int main() {
             continue;
         }
         const Kernels & plain = plain_kernels();
+        if (p == Precision::F32) ok = check_dit_ops(fast, plain) && ok;
         for (DType type : {DType::F32, DType::F16, DType::Q8_0}) {
             // in 96 and 1280 are whole blocks; 70 is not, as the speaker encoder's 1996 is not.
             struct Shape {
@@ -112,6 +165,38 @@ int main() {
                 ok = ok && pass;
                 std::printf("%-5s from %-4s %-14s %s SNR %s\n", precision_name(p), type == DType::F32 ? "F32" : type == DType::F16 ? "F16" : "Q8_0", s.name,
                             pass ? "ok    " : "FAILED", std::isinf(d) ? "equal" : (std::to_string(d) + " dB").c_str());
+            }
+
+            // linear_group sharing one input across three layers must match individual conv1d calls to the bit.
+            {
+                const int64_t t = 37, in = 96;
+                const Format f = format_for(p, type, "weight");
+                const int64_t outs_dim[3] = {96, 65, 33};
+                std::vector<Weight> gw;
+                std::vector<Packed> gp(3);
+                std::vector<std::vector<float>> gb(3), gy_group(3), gy_sep(3);
+                LinearOut louts[3];
+                for (int i = 0; i < 3; i++) {
+                    gw.push_back(weight(type, in, outs_dim[i], 1, g));
+                    fast.pack(gw.back().source, f, gp[i]);
+                    gb[i].resize((size_t) outs_dim[i]);
+                    for (float & v : gb[i]) v = 0.1f * unit(g);
+                    gy_group[i].resize((size_t) (t * outs_dim[i]));
+                    gy_sep[i].resize((size_t) (t * outs_dim[i]));
+                    louts[i] = {&gp[i], gb[i].data(), gy_group[i].data()};
+                }
+                std::vector<float> gx((size_t) (t * in));
+                for (float & v : gx) v = unit(g);
+                fast.linear_group(gx.data(), t, louts, 3);
+                bool same = true;
+                for (int i = 0; i < 3; i++) {
+                    fast.conv1d(gx.data(), t, gp[i], gb[i].data(), 1, gy_sep[i].data());
+                    same = same && std::equal(gy_group[i].begin(), gy_group[i].end(), gy_sep[i].begin());
+                }
+                ok = ok && same;
+                std::printf("%-5s from %-4s linear_group   %s\n", precision_name(p),
+                            type == DType::F32 ? "F32" : type == DType::F16 ? "F16" : "Q8_0",
+                            same ? "ok     equal to separate calls" : "FAILED differs from separate calls");
             }
 
             // Two units on 250 rows, which the fused units take in chunks of 96, the last one short, the second's input

@@ -19,6 +19,7 @@ inline int64_t even(int64_t in) { return (in + 1) / 2 * 2; }
 void pack(const Source & w, Format format, Packed & p);
 
 void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y);
+void linear_group(const float * x, int64_t t, const LinearOut * outs, int n);
 void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y);
 void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha, const float * inv_alpha);
 void snake_conv1d(const float * x, int64_t t, const Snake & s, float * work, const Packed & w, const float * bias,

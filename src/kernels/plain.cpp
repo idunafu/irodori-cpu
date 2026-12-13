@@ -146,6 +146,10 @@ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, in
     }
 }
 
+void linear_group(const float * x, int64_t t, const LinearOut * outs, int n) {
+    for (int i = 0; i < n; i++) conv1d(x, t, *outs[i].w, outs[i].bias, 1, outs[i].y);
+}
+
 void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y) {
     const Input in(w, x, t);
     const int64_t pad = stride / 2, n_out = t * stride;
@@ -228,11 +232,61 @@ void sigmoid_gate(float * y, const float * g, int64_t n) {
     for (int64_t i = 0; i < n; i++) y[i] *= 1.0f / (1.0f + std::exp(-g[i]));
 }
 
+float rms_scale(const float * x, int64_t n, float eps) {
+    double sum = 0;
+    for (int64_t i = 0; i < n; i++) sum += (double) x[i] * x[i];
+    return 1.0f / std::sqrt((float) (sum / n) + eps);
+}
+
+void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y) {
+    for (int64_t r = 0; r < rows; r++) {
+        const float * xr = x + r * dim;
+        float * yr = y + r * dim;
+        const float norm = rms_scale(xr, dim, eps);
+        for (int64_t i = 0; i < dim; i++) yr[i] = (xr[i] * norm) * (scale[i] + 1.0f) + shift[i];
+    }
+}
+
+void qk_norm_rope(float * q, float * k, int64_t rows, int64_t frames, int64_t heads, int64_t rope_heads,
+                  int64_t head_dim, float eps, const float * q_weight, const float * k_weight, const float * rope) {
+    const int64_t dim = heads * head_dim;
+    auto apply = [&](float * a, int64_t f, const float * w) {
+        const float * rp = rope + f * head_dim;
+        for (int64_t h = 0; h < heads; h++) {
+            float * v = a + h * head_dim;
+            const float * wh = w + h * head_dim;
+            const float norm = rms_scale(v, head_dim, eps);
+            for (int64_t d = 0; d < head_dim; d++) v[d] = (v[d] * norm) * wh[d];
+            if (h < rope_heads) {
+                for (int64_t d = 0; d < head_dim; d += 2) {
+                    const float c = rp[d], s = rp[d + 1], x0 = v[d], x1 = v[d + 1];
+                    v[d] = x0 * c - x1 * s;
+                    v[d + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+    };
+    for (int64_t r = 0; r < rows; r++) {
+        const int64_t f = r % frames;
+        apply(q + r * dim, f, q_weight);
+        if (k) apply(k + r * dim, f, k_weight);
+    }
+}
+
+void add_gated(float * x, const float * d, const float * gate, int64_t rows, int64_t dim) {
+    for (int64_t r = 0; r < rows; r++) {
+        float * xr = x + r * dim;
+        const float * dr = d + r * dim;
+        for (int64_t i = 0; i < dim; i++) xr[i] += dr[i] * gate[i];
+    }
+}
+
 }  // namespace
 
 const Kernels & plain_kernels() {
-    static const Kernels k{"plain", Precision::F32, pack, conv1d, conv_transpose, snake, snake_conv1d,
-                           snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate};
+    static const Kernels k{"plain", Precision::F32, pack, conv1d, linear_group, conv_transpose, snake, snake_conv1d,
+                           snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate, rms_norm_modulate,
+                           qk_norm_rope, add_gated};
     return k;
 }
 
