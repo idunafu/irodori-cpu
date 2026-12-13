@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,7 @@ struct Packed {
     Format format = Format::F32;
     int64_t in = 0, out = 0, k = 0;
     const void * values = nullptr;  // into `store`, or into the file when the set reads it as it is
-    std::vector<uint8_t> store;
+    std::unique_ptr<uint8_t[]> store;
     std::vector<float> scales;    // int8: a scale per output channel and tap
     std::vector<int32_t> sums;    // int8, AVX-512's layout: -128 times the sum of each such row's values
 };

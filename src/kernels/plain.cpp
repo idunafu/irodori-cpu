@@ -53,23 +53,23 @@ void pack(const Source & w, Format format, Packed & p) {
     if (format == Format::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
     std::vector<float> row((size_t) w.in);
     if (format == Format::F16 || format == Format::BF16) {
-        p.store.resize((size_t) (rows * w.in) * 2);
-        uint16_t * dst = reinterpret_cast<uint16_t *>(p.store.data());
+        p.store.reset(new uint8_t[(size_t) (rows * w.in) * 2]);
+        uint16_t * dst = reinterpret_cast<uint16_t *>(p.store.get());
         for (int64_t r = 0; r < rows; r++) {
             source_row(w, r / w.out, r % w.out, row.data());
             for (int64_t i = 0; i < w.in; i++) dst[r * w.in + i] = format == Format::F16 ? f16_bits(row[(size_t) i]) : bf16_bits(row[(size_t) i]);
         }
     } else {
         const int64_t padded = blocks(w.in) * kBlock;
-        p.store.assign((size_t) (rows * padded), 0);
+        p.store.reset(new uint8_t[(size_t) (rows * padded)]());
         p.scales.resize((size_t) rows);
-        int8_t * dst = reinterpret_cast<int8_t *>(p.store.data());
+        int8_t * dst = reinterpret_cast<int8_t *>(p.store.get());
         for (int64_t r = 0; r < rows; r++) {
             source_row(w, r / w.out, r % w.out, row.data());
             p.scales[(size_t) r] = quantize(row.data(), w.in, dst + r * padded);
         }
     }
-    p.values = p.store.data();
+    p.values = p.store.get();
 }
 
 /** The input of a product as the weight's format takes it: float32 (rounded to BF16 for BF16), or int8 rows. */
