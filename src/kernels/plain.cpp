@@ -213,27 +213,39 @@ float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, flo
     return x;
 }
 
-void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
+void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs, int64_t heads,
                int64_t head_dim, float scale, float * y) {
     const int64_t width = heads * head_dim;
+    int64_t n_kv = 0;
+    for (int s = 0; s < n_segs; s++) n_kv += segs[s].len;
     std::vector<float> w((size_t) n_kv);
     for (int64_t h = 0; h < heads; h++) {
         for (int64_t r = 0; r < n_q; r++) {
             const float * qr = q + r * width + h * head_dim;
             float most = -INFINITY;
-            for (int64_t j = 0; j < n_kv; j++) {
-                w[(size_t) j] = dot(qr, k + j * width + h * head_dim, head_dim) * scale;
-                most = std::max(most, w[(size_t) j]);
+            int64_t pos = 0;
+            for (int s = 0; s < n_segs; s++) {
+                const KvSegment & seg = segs[s];
+                const float sc = seg.scale * scale;
+                for (int64_t j = 0; j < seg.len; j++, pos++) {
+                    w[(size_t) pos] = dot(qr, seg.k + j * width + h * head_dim, head_dim) * sc;
+                    most = std::max(most, w[(size_t) pos]);
+                }
             }
             double sum = 0;
             for (int64_t j = 0; j < n_kv; j++) sum += (w[(size_t) j] = std::exp(w[(size_t) j] - most));
             const float inv = (float) (1.0 / sum);
             float * yr = y + r * width + h * head_dim;
             for (int64_t e = 0; e < head_dim; e++) yr[e] = 0;
-            for (int64_t j = 0; j < n_kv; j++) {
-                const float * vj = v + j * width + h * head_dim;
-                const float wj = w[(size_t) j] * inv;
-                for (int64_t e = 0; e < head_dim; e++) yr[e] += wj * vj[e];
+            pos = 0;
+            for (int s = 0; s < n_segs; s++) {
+                const KvSegment & seg = segs[s];
+                const float v_scale = inv * seg.scale;
+                for (int64_t j = 0; j < seg.len; j++, pos++) {
+                    const float * vj = seg.v + j * width + h * head_dim;
+                    const float wj = w[(size_t) pos] * v_scale;
+                    for (int64_t e = 0; e < head_dim; e++) yr[e] += wj * vj[e];
+                }
             }
         }
     }

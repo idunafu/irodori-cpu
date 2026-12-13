@@ -31,8 +31,9 @@ int main(int argc, char ** argv) {
         for (auto * a : {&q, &key, &value}) {
             for (float & x : *a) x = unit(g);
         }
+        const KvSegment seg{key.data(), value.data(), keys, 1.0f};
         auto run = [&] {
-            k.attention(q.data(), queries, key.data(), value.data(), keys, heads, dim, 1.0f / std::sqrt((float) dim), y.data());
+            k.attention(q.data(), queries, &seg, 1, heads, dim, 1.0f / std::sqrt((float) dim), y.data());
         };
         run();
         const auto start = std::chrono::steady_clock::now();

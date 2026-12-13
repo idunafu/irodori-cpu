@@ -86,9 +86,11 @@ Kernels instrument() {
         const double seconds = elapsed(start);
         record(shape("output ", w), seconds, (double) t * w.in * w.out * w.k);
     };
-    k.attention = [](auto q, auto nq, auto keys, auto v, auto nk, auto h, auto dim, auto scale, auto y) {
+    k.attention = [](auto q, auto nq, auto segs, auto n_segs, auto h, auto dim, auto scale, auto y) {
         const auto start = Clock::now();
-        original.attention(q, nq, keys, v, nk, h, dim, scale, y);
+        original.attention(q, nq, segs, n_segs, h, dim, scale, y);
+        int64_t nk = 0;
+        for (int i = 0; i < n_segs; i++) nk += segs[i].len;
         record("attention", elapsed(start), 2.0 * nq * nk * h * dim);
     };
     k.swiglu = [](auto a, auto b, auto n) {

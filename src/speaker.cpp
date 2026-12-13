@@ -71,7 +71,8 @@ std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) con
         const std::vector<float> v = linears_.apply(b + "attn_v", h, patches);
         heads(q, b + "q_norm");
         heads(k, b + "k_norm");
-        k_.attention(q.data(), patches, k.data(), v.data(), patches, heads_, head_dim, 1.0f / std::sqrt((float) head_dim), y.data());
+        const KvSegment seg{k.data(), v.data(), patches, 1.0f};
+        k_.attention(q.data(), patches, &seg, 1, heads_, head_dim, 1.0f / std::sqrt((float) head_dim), y.data());
         const std::vector<float> g = linears_.apply(b + "attn_gate", h, patches);
         k_.sigmoid_gate(y.data(), g.data(), (int64_t) y.size());
         const std::vector<float> o = linears_.apply(b + "attn_o", y, patches);
