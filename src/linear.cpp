@@ -52,4 +52,19 @@ void Linears::apply_into(const std::string & weight, const std::vector<float> & 
     k_.conv1d(x.data(), rows, l.w, l.bias.data(), 1, y.data());
 }
 
+void Linears::apply_group(const std::vector<float> & x, int64_t rows,
+                          std::initializer_list<std::pair<std::string, std::vector<float> *>> targets) const {
+    if (targets.size() == 0) return;
+    std::vector<LinearOut> outs;
+    outs.reserve(targets.size());
+    for (const auto & [weight, y] : targets) {
+        const Layer & l = get(weight);
+        if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
+        y->resize((size_t) (rows * l.out));
+        count_macs((double) rows * l.in * l.out);
+        outs.push_back({&l.w, l.bias.data(), y->data()});
+    }
+    k_.linear_group(x.data(), rows, outs.data(), (int) outs.size());
+}
+
 }  // namespace irodori

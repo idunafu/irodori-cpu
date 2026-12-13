@@ -93,6 +93,10 @@ private:
     float eps_, theta_;
     Linears linears_;
     std::map<std::pair<float, float>, std::vector<Modulation>> modulations_;
+    int64_t rope_frames_ = 0;
+    std::vector<float> rope_;  // cached interleaved [cos, sin] pairs for [rope_frames_, head_dim]
+    // Step work buffers kept between steps and sentences to avoid faulting ~15 MB of pages per step.
+    std::vector<float> buf_y_, buf_h_, buf_q_, buf_k_, buf_v_, buf_g_, buf_a_, buf_u_;
 };
 
 }  // namespace irodori

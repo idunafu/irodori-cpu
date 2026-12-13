@@ -49,6 +49,19 @@ Kernels instrument() {
         const double seconds = elapsed(start);
         record(shape(w.k == 1 ? "linear " : "conv ", w), seconds, (double) t * w.in * w.out * w.k);
     };
+    k.linear_group = [](auto x, auto t, auto outs, auto n) {
+        const auto start = Clock::now();
+        original.linear_group(x, t, outs, n);
+        const double seconds = elapsed(start);
+        if (n <= 0) return;
+        double macs = 0;
+        int64_t out_total = 0;
+        for (int i = 0; i < n; i++) {
+            macs += (double) t * outs[i].w->in * outs[i].w->out;
+            out_total += outs[i].w->out;
+        }
+        record("group " + std::to_string(n) + "x " + std::to_string(outs[0].w->in) + "x" + std::to_string(out_total), seconds, macs);
+    };
     k.snake_conv_transpose = [](auto x, auto t, auto & s, auto work, auto & w, auto b, auto stride, auto y) {
         const auto start = Clock::now();
         original.snake_conv_transpose(x, t, s, work, w, b, stride, y);
@@ -86,6 +99,22 @@ Kernels instrument() {
         const auto start = Clock::now();
         original.sigmoid_gate(y, g, n);
         record("sigmoid_gate", elapsed(start));
+    };
+    k.rms_norm_modulate = [](auto x, auto rows, auto dim, auto eps, auto shift, auto scale, auto y) {
+        const auto start = Clock::now();
+        original.rms_norm_modulate(x, rows, dim, eps, shift, scale, y);
+        record("rms_norm_modulate", elapsed(start));
+    };
+    k.qk_norm_rope = [](auto q, auto kv, auto rows, auto frames, auto heads, auto rope_heads, auto dim, auto eps,
+                        auto qw, auto kw, auto rope) {
+        const auto start = Clock::now();
+        original.qk_norm_rope(q, kv, rows, frames, heads, rope_heads, dim, eps, qw, kw, rope);
+        record("qk_norm_rope", elapsed(start));
+    };
+    k.add_gated = [](auto x, auto d, auto gate, auto rows, auto dim) {
+        const auto start = Clock::now();
+        original.add_gated(x, d, gate, rows, dim);
+        record("add_gated", elapsed(start));
     };
     return k;
 }

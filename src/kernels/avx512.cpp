@@ -68,6 +68,88 @@ void sigmoid_gate(float * y, const float * g, int64_t n) {
     });
 }
 
+inline float rms_scale(const float * x, int64_t n, float eps) {
+    __m512d s0 = _mm512_setzero_pd(), s1 = _mm512_setzero_pd();
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m512d a = _mm512_cvtps_pd(_mm256_loadu_ps(x + i));
+        const __m512d b = _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8));
+        s0 = _mm512_fmadd_pd(a, a, s0);
+        s1 = _mm512_fmadd_pd(b, b, s1);
+    }
+    double sum = _mm512_reduce_add_pd(_mm512_add_pd(s0, s1));
+    for (; i < n; i++) sum += (double) x[i] * x[i];
+    return 1.0f / std::sqrt((float) (sum / (double) n) + eps);
+}
+
+void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    parallel_for((rows + 15) / 16, [&](int64_t c) {
+        for (int64_t r = c * 16; r < std::min(rows, c * 16 + 16); r++) {
+            const float * xr = x + r * dim;
+            float * yr = y + r * dim;
+            const __m512 norm = _mm512_set1_ps(rms_scale(xr, dim, eps));
+            for (int64_t i = 0; i < dim; i += 16) {
+                const __mmask16 m = lanes(dim - i);
+                const __m512 xv = _mm512_maskz_loadu_ps(m, xr + i);
+                const __m512 sv = _mm512_add_ps(_mm512_maskz_loadu_ps(m, scale + i), one);
+                const __m512 sh = _mm512_maskz_loadu_ps(m, shift + i);
+                _mm512_mask_storeu_ps(yr + i, m, _mm512_fmadd_ps(_mm512_mul_ps(xv, norm), sv, sh));
+            }
+        }
+    });
+}
+
+void qk_norm_rope(float * q, float * k, int64_t rows, int64_t frames, int64_t heads, int64_t rope_heads,
+                  int64_t head_dim, float eps, const float * q_weight, const float * k_weight, const float * rope) {
+    if (head_dim % 2 != 0) throw std::logic_error("qk_norm_rope requires an even head_dim");
+    const int64_t dim = heads * head_dim;
+    auto apply = [&](float * a, int64_t f, const float * w) {
+        const float * rp = rope + f * head_dim;
+        for (int64_t h = 0; h < heads; h++) {
+            float * v = a + h * head_dim;
+            const float * wh = w + h * head_dim;
+            const __m512 norm = _mm512_set1_ps(rms_scale(v, head_dim, eps));
+            const bool rot = h < rope_heads;
+            for (int64_t d = 0; d < head_dim; d += 16) {
+                const __mmask16 m = lanes(head_dim - d);
+                __m512 x = _mm512_mul_ps(_mm512_mul_ps(_mm512_maskz_loadu_ps(m, v + d), norm), _mm512_maskz_loadu_ps(m, wh + d));
+                if (rot) {
+                    const __m512 cs = _mm512_maskz_loadu_ps(m, rp + d);
+                    const __m512 sc = _mm512_permute_ps(cs, 0xb1);
+                    const __m512 ev = _mm512_moveldup_ps(x);
+                    const __m512 od = _mm512_movehdup_ps(x);
+                    x = _mm512_fmaddsub_ps(ev, cs, _mm512_mul_ps(od, sc));
+                }
+                _mm512_mask_storeu_ps(v + d, m, x);
+            }
+        }
+    };
+    parallel_for((rows + 15) / 16, [&](int64_t c) {
+        for (int64_t r = c * 16; r < std::min(rows, c * 16 + 16); r++) {
+            const int64_t f = r % frames;
+            apply(q + r * dim, f, q_weight);
+            if (k) apply(k + r * dim, f, k_weight);
+        }
+    });
+}
+
+void add_gated(float * x, const float * d, const float * gate, int64_t rows, int64_t dim) {
+    parallel_for((rows + 15) / 16, [&](int64_t c) {
+        for (int64_t r = c * 16; r < std::min(rows, c * 16 + 16); r++) {
+            float * xr = x + r * dim;
+            const float * dr = d + r * dim;
+            for (int64_t i = 0; i < dim; i += 16) {
+                const __mmask16 m = lanes(dim - i);
+                const __m512 xv = _mm512_maskz_loadu_ps(m, xr + i);
+                const __m512 dv = _mm512_maskz_loadu_ps(m, dr + i);
+                const __m512 gv = _mm512_maskz_loadu_ps(m, gate + i);
+                _mm512_mask_storeu_ps(xr + i, m, _mm512_fmadd_ps(dv, gv, xv));
+            }
+        }
+    });
+}
+
 /**
  * y_r = inv_r sum_j s_r[j] v_j, v_j being V vectors, for nr <= R rows of scores at once, so that each v_j loaded serves
  * them all and R V sums run side by side; one row at a time waited on each sum's latency.
@@ -96,7 +178,7 @@ void weigh_values(const float * const * s, int64_t nr, const float * v, int64_t 
 // share each pair of key vectors. The 24 accumulators fit beside the operands, as in the F32 products.
 void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
                int64_t head_dim, float scale, float * y) {
-    if (head_dim % 16 != 0 || head_dim > 128) throw std::logic_error("heads must be a multiple of 16 values, at most 128");
+    if (head_dim <= 0 || head_dim % 16 != 0 || head_dim > 128) throw std::logic_error("heads must be a multiple of 16 values, at most 128");
     constexpr int64_t kQ = 12, kKeys = 32;
     const int64_t width = heads * head_dim, padded = (n_kv + kKeys - 1) / kKeys * kKeys, vectors = head_dim / 16;
     parallel_for(heads, [&](int64_t h) {
@@ -189,8 +271,10 @@ void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha
 }  // namespace avx512
 
 const Kernels & avx512_kernels() {
-    static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::conv_transpose, avx512::snake,
-                           avx512::snake_conv1d, avx512::snake_conv_transpose, avx512::residual_units, attention, swiglu, sigmoid_gate};
+    static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::linear_group,
+                           avx512::conv_transpose, avx512::snake, avx512::snake_conv1d, avx512::snake_conv_transpose,
+                           avx512::residual_units, attention, swiglu, sigmoid_gate, rms_norm_modulate, qk_norm_rope,
+                           add_gated};
     return k;
 }
 

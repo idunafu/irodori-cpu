@@ -493,6 +493,20 @@ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, in
     convolve(x, t, w, bias, dilation, y, nullptr);
 }
 
+void linear_group(const float * x, int64_t t, const LinearOut * outs, int n) {
+    if (n <= 0) return;
+    const Input in(*outs[0].w, x, t);
+    std::vector<Product> ps;
+    ps.reserve((size_t) n);
+    for (int i = 0; i < n; i++) {
+        if (outs[i].w->k != 1 || outs[i].w->in != outs[0].w->in || outs[i].w->format != outs[0].w->format) {
+            throw std::logic_error("linear_group outputs must be linear layers of the same input width and format");
+        }
+        ps.push_back(convolution(in, t, *outs[i].w, outs[i].bias, 1, outs[i].y));
+    }
+    run(ps);
+}
+
 void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y) {
     convolve_transposed(x, t, w, bias, stride, y, nullptr);
 }
