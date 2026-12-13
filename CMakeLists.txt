@@ -45,6 +45,9 @@ target_include_directories(irodori PUBLIC src)
 target_compile_options(irodori PRIVATE -Wall -Wextra)
 target_link_libraries(irodori PUBLIC Threads::Threads)
 
+add_executable(attention-bench bench/attention.cpp)
+target_link_libraries(attention-bench PRIVATE irodori)
+
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     add_executable(peak bench/peak.cpp)
     target_link_libraries(peak PRIVATE Threads::Threads)

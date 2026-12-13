@@ -39,12 +39,17 @@ const Linears::Layer & Linears::get(const std::string & weight) const {
 }
 
 std::vector<float> Linears::apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const {
+    std::vector<float> y;
+    apply_into(weight, x, rows, y);
+    return y;
+}
+
+void Linears::apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const {
     const Layer & l = get(weight);
     if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
-    std::vector<float> y((size_t) (rows * l.out));
+    y.resize((size_t) (rows * l.out));
     count_macs((double) rows * l.in * l.out);
     k_.conv1d(x.data(), rows, l.w, l.bias.data(), 1, y.data());
-    return y;
 }
 
 }  // namespace irodori
