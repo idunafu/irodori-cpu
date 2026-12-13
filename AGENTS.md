@@ -705,6 +705,50 @@ residual cases and 48 attention cases passed in Release, Debug and Clang's addre
 sanitizers. The seeded WAVE files matched aba1391 byte for byte at all three precisions. The plain int8
 exception below reproduced, with both dumps' float samples identical to those before the changes.
 
+### AVX-512 int8 8×48 tiles, N-column linear splitting, and DiT fusion on Xeon w5-3423
+
+Three ISA-general optimizations were added for all AVX-512 (+VNNI/+BF16) CPUs:
+
+- **Int8 8×48 tile (`avx512-pack.cpp`, `avx512-products.cpp`)**: With row-level scales, float32 sums are no longer
+  needed inside the K loop, so int8 now packs 48-column panels (3 ZMM vectors × 8 rows = 24 int32 accumulators, 3
+  `vpdpbusd` per input broadcast; smaller tail widths dispatch to 1- or 2-vector specializations, cutting work on
+  `output 96x1` and 32-column tails). A `"+v"` `vpdpbusd` helper on GCC prevents GCC 16 from emitting 24 redundant
+  `vmovdqa` register copies per block in the inner loop.
+- **Column-only splitting for moderate linear layers (`avx512-products.cpp`)**: Linear layers with at most 512 rows
+  and enough output tiles partition along output columns only so each weight panel is streamed once across all rows
+  instead of once per `kChunk = 96` rows.
+- **Grouped linear projections, AVX-512 DiT ops and reused step buffers (`kernels.h`, `avx512.cpp`, `dit.*`,
+  `linear.*`)**: `linear_group` shares one input quantization pass and one `parallel_for` barrier across `attn_q/k/v/gate`
+  (4→1), `ffn_gate/up` (2→1), and `prepare()`'s condition `k/v` (2→1). `rms_norm_modulate`, `qk_norm_rope` (double-precision
+  RMS sum + `vfmaddsubps` RoPE), and `add_gated` move DiT's previously scalar SSE2 ops into `Kernels`. `Dit` caches the
+  interleaved RoPE table for the frame count and keeps its step work buffers between steps. On 240 frames at int8 (4
+  threads), `stage-profile`'s `other_ms` fell from 11.4–13.3 ms to 1.9 ms, and total warm DiT step time fell to 99.5 ms.
+
+Alternating measurements (three pairs each) against 62d7b98 on Intel Xeon w5-3423 (2026-12-14, booted 2026-12-11 14:33
+JST, kernel 7.3.8-zen1-1-zen, GCC 16.2.1, Release, AVX-512F/BW/VL, FMA, BF16 and VNNI, steal 0%). Four threads ran on
+CPUs 4 to 7, two on CPUs 8 and 9 (without `CPUQuota`). The 20 sentences gave 143.3 s of speech at int8 and 143.0 s at
+f32; the 3-sentence subset gave 16.4 s at int8 and 16.3 s at f32 and bf16. Medians, excluding load:
+
+| Precision, threads | Sentences | RTFx before / after | Sampling (s) | Codec (s) | Peak RSS (MiB) |
+|---|---|---|---|---|---|
+| int8, 4 | 20 | 7.655 / 8.628 (+12.7%) | 7.69 / 6.34 (-17.6%) | 9.73 / 8.99 (-7.6%) | 2,039 / 2,042 |
+| int8, 2 | 3 | 5.215 / 5.896 (+13.1%) | 1.17 / 0.98 (-16.2%) | 1.75 / 1.59 (-9.1%) | 2,039 / 2,042 |
+| bf16, 4 | 3 | 1.746 / 1.856 (+6.3%) | 3.45 / 3.28 (-4.9%) | 5.68 / 5.31 (-6.5%) | 3,066 / 3,066 |
+| f32, 2 | 3 | 2.010 / 2.053 (+2.1%) | 3.24 / 3.08 (-4.9%) | 4.65 / 4.63 | 3,191 / 3,191 |
+| f32, 4 | 20 | 3.170 / 3.149 (within spread) | 18.74 / 18.81 | 24.97 / 25.33 | 3,191 / 3,191 |
+
+Int8 improved on every pair with zero range overlap (4t 20 sentences: 7.488–8.143 vs 8.506–9.422; 2t 3 sentences:
+5.155–5.243 vs 5.797–5.898), raising int8 sampling from 1,035 to 1,257 GOPS (49.8% of the 2,524 G ops/s `vpdpbusd`
+peak) and codec from 1,614 to 1,748 GOPS (69.3% of peak). F32 on 2 threads improved on all three pairs (2.004–2.014 vs
+2.020–2.065), while F32 on 4 threads stayed within turbo-frequency spread (the redundant contiguous-branch specialization
+in `tile<Format>` was removed after verifying GCC emitted identical inner loops).
+
+All `kernels-check` cases (including new `linear_group` bit-equality and `rms_norm_modulate`, `qk_norm_rope`,
+`add_gated` checks >120 dB vs plain) passed in Release, Debug, Clang ASan+UBSan and `IRODORI_KERNELS=plain`. All stage
+checks (`dit-check`, `codec-check`, `synthesis-check`) passed on both MF dumps at all three precisions (f32 synthesis
+54.4 / 48.2 dB, bf16 25.6 / 11.4 dB, int8 2.2 / 13.8 dB; f32 seeded WAVE matched 62d7b98 byte for byte; int8 differs
+slightly due to single-rounding FMA in the new AVX-512 DiT norm/RoPE ops).
+
 ### Open questions
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
