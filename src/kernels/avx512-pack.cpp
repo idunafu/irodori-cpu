@@ -92,30 +92,32 @@ float quantize_row(const float * v, int64_t n, int8_t * q, int32_t * sum) {
  * The layouts, so that a tile reads its weights in order, the channels past `out` zero:
  *   F32 and F16: [tap][tile][in][32];
  *   BF16: [tap][tile][in / 2][32][2], an input pair per 32-bit lane as vdpbf16ps takes it, `in` made even;
- *   int8: [tap][tile][block][8][32][4], four inputs per lane as vpdpbusd takes them, `in` padded with zeros to whole
- *   blocks, with a scale and -128 times the sum of the values for each [tap][tile][32].
+ *   int8: [tap][tile][in / 4][48][4], four inputs per lane as vpdpbusd takes them, `in` padded with zeros to whole
+ *   blocks, with a scale and -128 times the sum of the values for each [tap][tile][48].
  */
 void pack(const Source & w, Format format, Packed & p) {
     p.format = format;
     p.in = w.in;
     p.out = w.out;
     p.k = w.k;
-    const int64_t ot = tiles(w.out), in = w.in, nb = blocks(in), in2 = even(in);
+    const int64_t col_tile = format == Format::Int8 ? kCols8 : kCols;
+    const int64_t ot = format == Format::Int8 ? tiles8(w.out) : tiles(w.out);
+    const int64_t in = w.in, nb = blocks(in), in2 = even(in);
     if (format == Format::F32 && w.type != DType::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
     const int64_t bytes = format == Format::F32 ? in * 4 : format == Format::F16 ? in * 2 : format == Format::BF16 ? in2 * 2 : nb * kBlock;
-    const size_t panel_bytes = (size_t) (kCols * bytes);
+    const size_t panel_bytes = (size_t) (col_tile * bytes);
     p.store.reset(new uint8_t[w.k * ot * panel_bytes]);
     if (format == Format::Int8) {
-        p.scales.assign((size_t) (w.k * ot * kCols), 0.0f);
+        p.scales.assign((size_t) (w.k * ot * kCols8), 0.0f);
         p.sums.assign(p.scales.size(), 0);
     }
     parallel_for(w.k * ot, [&](int64_t job) {
         const int64_t tap = job / ot, tile = job % ot;
-        const int64_t first = tile * kCols, cols = std::min(kCols, w.out - first);
+        const int64_t first = tile * col_tile, cols = std::min(col_tile, w.out - first);
         uint8_t * panel = p.store.get() + job * panel_bytes;
         // A full panel is overwritten, so let its thread fault in the pages. Only padding needs zeros. The int8
         // row buffer below supplies its own zeros through the end of the last block.
-        if (cols < kCols || (format == Format::BF16 && in2 != in)) std::memset(panel, 0, panel_bytes);
+        if (cols < col_tile || (format == Format::BF16 && in2 != in)) std::memset(panel, 0, panel_bytes);
         if (format == Format::F16 && w.type == DType::F16 && cols == kCols && in % 8 == 0) {
             const auto * src = static_cast<const uint16_t *>(w.data) + (tap * w.out + first) * in;
             pack_half_panel(src, in, reinterpret_cast<uint16_t *>(panel));
@@ -153,9 +155,9 @@ void pack(const Source & w, Format format, Packed & p) {
                 source_row(w, tap, first + o, row.data());
                 int32_t sum;
                 const float scale = quantize_row(row.data(), in, q.data(), &sum);
-                for (int64_t i = 0; i < nb * kBlock; i += 4) std::memcpy(panel + i * kCols + o * 4, q.data() + i, 4);
-                p.scales[(size_t) (job * kCols + o)] = scale;
-                p.sums[(size_t) (job * kCols + o)] = -128 * sum;
+                for (int64_t i = 0; i < nb * kBlock; i += 4) std::memcpy(panel + i * kCols8 + o * 4, q.data() + i, 4);
+                p.scales[(size_t) (job * kCols8 + o)] = scale;
+                p.sums[(size_t) (job * kCols8 + o)] = -128 * sum;
             }
         }
     });
