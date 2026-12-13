@@ -22,7 +22,7 @@ namespace irodori {
 
 namespace {
 
-__mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
+using avx512::lanes;
 
 constexpr int64_t kChunk = 96;
 

@@ -184,7 +184,7 @@ void snake_conv_transpose(const float * x, int64_t t, const Snake & s, float * w
     conv_transpose(work, t, w, bias, stride, y);
 }
 
-void residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
+float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
     for (int j = 0; j < n; j++) {
         const ResidualUnit & u = us[j];
         std::vector<float> h((size_t) (t * u.conv1->out)), a((size_t) (t * u.conv2->out));
@@ -192,6 +192,7 @@ void residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float 
         snake_conv1d(h.data(), t, u.snake2, h.data(), *u.conv2, u.bias2, 1, a.data());
         for (size_t i = 0; i < a.size(); i++) x[i] += a[i];
     }
+    return x;
 }
 
 void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
