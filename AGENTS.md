@@ -903,9 +903,69 @@ All four new rounds beat all four baseline rounds at every thread count, lifting
 `+35.7%` on 8t (`35.46` RTFx). Release and Debug ASan+UBSan `kernels-check` passed, and seeded `say` WAV matched
 `e1c3c54` byte for byte (`606,764` B).
 
+### Startup load time and peak RSS optimizations on Ryzen 9 9950X (`f043853`–`ded1617`)
+
+Four changes target cold and warm startup latency and peak memory during loading:
+
+- **SIMD block-transpose weight packing (`f043853`, `avx512-pack.cpp`)**: Replaces scalar strided scatter loops with
+  8×8 SIMD block transposes (`transpose_u16_8x8` for F16, `transpose_u32_8x8` for F32/BF16/Int8), converts source rows
+  directly to F16/BF16 in registers, fuses `max(|row|)` into int8 source decoding, and reuses `thread_local` staging
+  buffers across jobs.
+- **Zero-copy `Tokenizer` (`01c2185`, `tokenizer.*`)**: Borrows `tokens_` and `scores_` directly from `Gguf::values()`,
+  reserves `ids_` upfront, and looks up substrings in `encode_piece()` via `std::string_view`, cutting `Tokenizer`
+  construction from `8.2 → 3.4 ms`.
+- **Lazy `SpeakerEncoder` packing (`455fa3c`, `speaker.*`)**: Defers packing `speaker.*` weights until
+  `SpeakerEncoder::encode()` is first called, skipping them entirely for `--voice none` and embedding-only voices.
+- **Selective prefetch, per-component weight page release, and `text.embd` batch prefetch (`ded1617`, `gguf.*`,
+  `synthesizer.*`, `text-encoder.cpp`, `duration.cpp`, `dit.cpp`, `codec.cpp`, `speaker.cpp`)**: `Synthesizer` hints
+  asynchronous readahead (`MADV_WILLNEED`) only for tensors packed at startup (`text.blk.`, `text.proj.`, `duration.`,
+  `dit.`, `codec.dec.`, skipping ~607 MB of unused caption, prefix, and codec encoder weights); each component drops
+  its packed weight pages (`>= 64 KB`, excluding `*.embd`, inward page-aligned so interleaved small F32 norms and
+  biases stay resident) immediately after packing instead of holding all GGUF pages until constructor end; and
+  `TextEncoder::encode()` issues `MADV_WILLNEED` for all requested `embd` rows before reading them.
+
+Alternating measurements against `16f4d04` on the same AMD Ryzen 9 9950X and boot (2026-12-14, booted 2026-12-07
+19:09:50, kernel 7.0.0-44-generic, GCC 13.3.0, Release, steal 0%).
+
+Warm worker startup to `ready` (medians of four alternating rounds, files in page cache; `v=none` skips speaker
+packing, `v=ref` loads `ref.voice.gguf` via `--add-voice`):
+
+| Precision, file, threads | `v=none` before / after | `v=ref` before / after |
+|---|---|---|
+| int8 (Q8_0), 4t | 136.7 / 103.9 ms (`-24.0%`, 1.32×) | 151.7 / 128.7 ms (`-15.2%`, 1.18×) |
+| int8 (Q8_0), 2t | 214.2 / 151.2 ms (`-29.4%`, 1.42×) | 236.3 / 190.1 ms (`-19.5%`, 1.24×) |
+| bf16 (F16), 4t | 175.4 / 147.4 ms (`-16.0%`, 1.19×) | 190.3 / 173.8 ms (`-8.7%`, 1.09×) |
+| bf16 (F16), 2t | 263.0 / 209.6 ms (`-20.3%`, 1.25×) | 288.0 / 253.0 ms (`-12.2%`, 1.14×) |
+| f32 (Q8_0), 4t | 181.2 / 135.0 ms (`-25.5%`, 1.34×) | 195.1 / 160.3 ms (`-17.8%`, 1.22×) |
+| f32 (Q8_0), 2t | 286.8 / 192.9 ms (`-32.7%`, 1.49×) | 309.1 / 231.1 ms (`-25.2%`, 1.34×) |
+| f32 (F16), 4t | 176.1 / 160.0 ms (`-9.1%`, 1.10×) | 192.1 / 187.3 ms (`-2.5%`, 1.03×) |
+| f32 (F16), 2t | 257.1 / 234.1 ms (`-8.9%`, 1.10×) | 280.9 / 278.6 ms (`-0.8%`, 1.01×) |
+
+Cold worker startup to `ready` and first-request `text` stage (`int8` Q8_0, page cache evicted with
+`POSIX_FADV_DONTNEED` before every run, medians of three alternating rounds on local NVMe):
+
+| Threads, voice | Cold `ready` before / after | First-request `text` before / after |
+|---|---|---|
+| 4t, `v=none` | 781.9 / 692.0 ms (`-11.5%`) | 24.1 / 22.6 ms (`-6.2%`) |
+| 4t, `v=ref` | 778.9 / 753.9 ms (`-3.2%`) | 22.8 / 20.2 ms (`-11.4%`) |
+| 2t, `v=none` | 886.9 / 703.0 ms (`-20.7%`) | 34.6 / 33.5 ms (`-3.2%`) |
+| 2t, `v=ref` | 940.8 / 797.2 ms (`-15.3%`) | 32.3 / 29.5 ms (`-8.7%`) |
+
+20-sentence `worker-bench.py` peak RSS and RTFx (4t, `--add-voice`):
+
+| Precision, file | Peak RSS before / after | RTFx before / after |
+|---|---|---|
+| int8 (Q8_0) | 2,042 / 1,284 MiB (`-758 MiB`, `-37.1%`) | 20.860 / 21.123 |
+| bf16 (F16) | 3,066 / 1,951 MiB (`-1,115 MiB`, `-36.4%`) | 12.634 / 12.632 |
+| f32 (F16) | 3,190 / 1,950 MiB (`-1,240 MiB`, `-38.9%`) | 6.874 / 6.883 |
+
+Warm `prefetch_weights` overhead measured `0.0 ms`. Release and Debug ASan+UBSan `kernels-check` plus an ASan+UBSan
+end-to-end `say` with `--voice` and `--instructions` passed; seeded `say` WAVs matched `16f4d04` byte for byte across
+all 8 combinations (`f32 F16`, `bf16 F16`, `int8 Q8_0`, `f32 Q8_0` × `voice=none` and `voice=ref`).
+
 ### Open questions
 
-- Confirm the `7ceda5f`–`ba93f2b` codec optimizations on Intel Xeon w5-3423 (Sapphire Rapids) and Muse's VM.
+- Confirm the `7ceda5f`–`ded1617` codec and startup/RSS optimizations on Intel Xeon w5-3423 (Sapphire Rapids) and Muse's VM.
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
   against the official waveform, below the 0 dB bound. Its DiT and codec checks passed individually. The
@@ -921,8 +981,10 @@ All four new rounds beat all four baseline rounds at every thread count, lifting
   rounding of the products' inputs at 13% and the attention at 7%; the int8 tile was fastest at its 6 rows of 4 to 8
   (the codec of mf-long 2.34 s against 2.42 to 2.62 s on 4 threads).
 - On Muse a load from disk still takes about 6 s, and the first request after it spends about 1.2 s more in the text
-  stage. That stage probably reads the text encoders' embedding rows from the file, which `release()` let the system
-  drop; not checked. Why one `say` of 0.1.0 took 14 s where a worker was ready in 5.2 s is not known.
+  stage. That stage reads the text encoder's embedding rows (`text.embd`) and small norm weights from the file, which
+  bulk `release()` previously dropped; `ded1617` keeps small tensors resident and batch-prefetches `embd` rows, but its
+  effect on Muse's network disk is not yet measured. Why one `say` of 0.1.0 took 14 s where a worker was ready in 5.2 s
+  is not known.
 
 ## Code
 
