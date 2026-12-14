@@ -831,6 +831,52 @@ Zen 5 observation that 6-row int8 tiles outperformed 8-row tiles in the codec. B
 seeded `say` WAVs (`0a6682b` vs `2545155`) matched in length with SNR `85.5 dB` (`f32`), `29.9 dB` (`bf16`) and
 `7.6 dB` (`int8`).
 
+### Cache-resident codec suffix chunking, fused snake/quant/residual, out=1 conv and AVX-512 tanh on Ryzen 9 9950X
+
+Three ISA-general codec optimizations (`7ceda5f`, `76683e9`, `c8e2213`) were added for all AVX-512 (+VNNI/+BF16) CPUs:
+
+- **Fused snake, input rounding and residual add + 2-way unrolled `sin2_ps` (`avx512.h`, `avx512-products.cpp`)**:
+  `snake_round_row` fuses `snake_row` with `round_row` (converting to BF16 in registers with zero intermediate writes;
+  tracking `max(|y|)` in one pass for int8, eliminating `round_row`'s first scan). `add_snake_round_row` fuses the
+  residual add `yr = xr + a` with the next unit's `snake1` and rounding so `yr` is never read back. `snake_row` unrolls
+  2 vectors at a time to interleave `sin2_ps` latency across both FMA pipes. All three match separate operations to the
+  bit.
+- **Dense `out == 1` convolution specialization and AVX-512 `tanh` (`avx512-products.cpp`, `avx512.cpp`, `codec.cpp`,
+  `kernels.h`, `plain.cpp`)**: `run_rows_out1` extracts the small single-channel weight (`codec.dec.conv_out`, `96x1 k7`)
+  contiguously and runs full-width SIMD dot products across `in` (4 rows at a time), avoiding 128–192 B strided weight
+  loads and 15/16 wasted output lanes (bit-exact for `int8`, `134–145 dB` SNR for `f32`/`bf16`). The final `tanh` runs
+  in AVX-512 (`< 2 ulp`, `> 120 dB` SNR vs `std::tanh`, `1.51 → 0.03 ms` on 192 frames).
+- **Cache-resident time-chunked codec suffix (`codec.h`, `codec.cpp`)**: When `stage == nullptr`, the high-rate suffix
+  (`blk.2 → blk.3 → conv_out → tanh`, 76% of codec time and ~18 MB/s of float32 activations) runs in a single
+  `parallel_for` over balanced L3-resident time chunks (target `384` `blk.1` frames for `<=4` threads, `256` for `>=6`
+  threads, chunk count rounded to a multiple of `threads()`), trimming halo after each block (`9 → 22 → 3` frames).
+  Peak codec activation buffers drop 4× (from `blk.2`/`blk.3` down to `blk.1`, plus ~3–5 MB/thread) and chunked decode
+  matches unchunked decode bit for bit (`bit_diffs = 0` on 1, 7, 37 and 96 frames at `f32`, `bf16` and `int8`).
+
+Alternating measurements (three pairs each) against `2545155` on the same AMD Ryzen 9 9950X and boot (2026-12-14,
+booted 2026-12-07 19:09:50, kernel 7.0.0-44-generic, GCC 13.3.0, Release, steal 0%). Medians excluding load, peak RSS
+in MiB:
+
+| Precision, threads | Sentences | RTFx before / after | Codec (s) | 4t Codec peak share | Peak RSS |
+|---|---|---|---|---|---|
+| f32, 4 | 20 | 6.649 / 6.871 (+3.3%) | 13.75 / 13.04 (-5.1%) | 78.1 → 82.3% | 3,190 / 3,190 |
+| bf16, 4 | 20 | 11.741 / 12.629 (+7.6%) | 7.60 / 6.75 (-11.1%) | 76.9 → 86.6% | 3,065 / 3,066 |
+| int8, 4 | 20 | 18.399 / 20.662 (+12.3%) | 4.98 / 4.14 (-16.9%) | 54.3 → 65.4% | 2,042 / 2,042 |
+| f32, 8 | 20 | 11.818 / 12.161 (+2.9%) | 7.63 / 7.28 (-4.6%) | | 3,189 / 3,189 |
+| bf16, 8 | 20 | 19.776 / 21.451 (+8.5%) | 4.38 / 3.81 (-13.0%) | | 3,064 / 3,064 |
+| int8, 8 | 20 | 30.570 / 34.837 (+14.0%) | 2.83 / 2.26 (-20.2%) | | 2,041 / 2,041 |
+| f32, 2 | 3 | 3.430 / 3.555 (+3.6%) | 3.05 / 2.89 (-5.4%) | | 3,190 / 3,190 |
+| bf16, 2 | 3 | 6.118 / 6.643 (+8.6%) | 1.69 / 1.49 (-11.9%) | | 3,066 / 3,066 |
+| int8, 2 | 3 | 9.601 / 10.952 (+14.1%) | 1.12 / 0.91 (-18.7%) | | 2,042 / 2,042 |
+
+All 9 configurations improved on every pair with zero range overlap and <0.4% spread. Against pre-fork `0a6682b`,
+cumulative 4-thread gains on Zen 5 are now `+11.9%` (`f32`), `+19.5%` (`bf16`) and `+27.3%` (`int8`, `20.66` RTFx), and
+8-thread gains are `+17.0%` (`f32`), `+26.1%` (`bf16`) and `+33.3%` (`int8`, `34.84` RTFx). `stage-profile codec` (4t,
+192 frames) fell from `264.85 → 243.50 ms` (`-8.1%`) with fusion + `out=1` + `tanh` alone and to `223.76 ms` (`-15.5%`)
+with chunking at `int8` (`406.56 → 367.80 ms` at `bf16`, `741.22 → 704.76 ms` at `f32`). Release, plain and Debug
+ASan+UBSan `kernels-check` passed; seeded `say` WAVs matched `2545155` within `1 LSB` (`104.0 dB` `f32`, `106.5 dB`
+`bf16`, `113.8 dB` `int8`).
+
 ### Open questions
 
 - On Ryzen 9 9950X (Zen 5), `int8` codec regressed slightly from `0a6682b` to `2545155` (`+1.3%` on 4t, `+1.7%` on 8t)
