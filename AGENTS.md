@@ -791,7 +791,51 @@ Alternating measurements (three pairs each) against `12d95bb` on the same Intel 
   was also 1.5–1.8× slower than optimized F32 attention (`attention-bench` 4t: 137q 0.78–1.04 ms, 345q 3.13–4.32 ms, 600q
   8.41–9.19 ms). Not merged.
 
+### Pre-fork (`0a6682b`) vs current (`2545155`) across f32, bf16 and int8 on Ryzen 9 9950X (Zen 5)
+
+Alternating measurements (three pairs each) of `0a6682b` against `2545155` on an AMD Ryzen 9 9950X (Zen 5, 16 cores /
+32 threads, 2026-12-14, booted 2026-12-07 19:09:50, kernel 7.0.0-44-generic, GCC 13.3.0, Release, AVX-512F/BW/VL, FMA,
+BF16 and VNNI, steal 0%). The worker ran v5-Small-MF at 4 steps with F16 at `f32` and `bf16` and Q8_0 at `int8`, using
+the 20 sentences of `speechcpp-baseline.sh` (141.7 s of audio at `f32`/`bf16`, 141.8 s at `int8`) and a reference voice
+made with `0a6682b`'s `say --voice none --seed 3` and `voice` on Q8_0. Threads were pinned to physical cores of CCD 0:
+2t on CPUs `0–1`, 4t on `0–3` and 8t on `0–7`.
+
+Best of five `build/peak 4` runs on CPUs `0–3`:
+- 1t: FMA `362.2` GFLOPS, `vdpbf16ps` `675.2` GFLOPS, `vpdpbusd` `1,454.0` G ops/s, read `52.0` GB/s.
+- 2t: FMA `723.3` GFLOPS, `vdpbf16ps` `1,328.9` GFLOPS, `vpdpbusd` `2,877.0` G ops/s, read `51.5` GB/s.
+- 4t: FMA `1,446.5` GFLOPS, `vdpbf16ps` `2,655.8` GFLOPS, `vpdpbusd` `5,739.4` G ops/s, read `51.3` GB/s.
+
+Warm load to `ready` on 4 threads (medians of four alternating rounds, files in page cache):
+- `f32`: `0.452 → 0.188 s` (`2.41×`), `bf16`: `0.440 → 0.186 s` (`2.36×`), `int8`: `0.279 → 0.160 s` (`1.74×`).
+
+End-to-end `worker-bench.py` (medians excluding load, peak RSS in MiB):
+
+| Precision, threads | Sentences | RTFx before / after | Sampling (s) | Codec (s) | Peak share (4t: Samp / Codec) | Peak RSS |
+|---|---|---|---|---|---|---|
+| f32, 4 | 20 | 6.143 / 6.640 (+8.1%) | 7.99 / 7.02 (-12.1%) | 14.50 / 13.75 (-5.2%) | 68.1→77.5% / 74.0→78.1% | 3,190 / 3,190 |
+| bf16, 4 | 20 | 10.571 / 11.742 (+11.1%) | 4.98 / 3.92 (-21.2%) | 7.87 / 7.60 (-3.5%) | 59.5→75.6% / 74.3→76.9% | 3,066 / 3,065 |
+| int8, 4 | 20 | 16.233 / 18.407 (+13.4%) | 3.28 / 2.19 (-33.1%) | 4.93 / 4.99 (+1.3%) | 41.9→62.6% / 55.0→54.3% | 2,038 / 2,042 |
+| f32, 2 | 3 | 3.229 / 3.439 (+6.5%) | 1.74 / 1.52 (-12.7%) | 3.12 / 3.04 (-2.6%) | | |
+| bf16, 2 | 3 | 5.617 / 6.149 (+9.5%) | 1.02 / 0.83 (-18.4%) | 1.74 / 1.68 (-3.5%) | | |
+| int8, 2 | 3 | 8.563 / 9.613 (+12.3%) | 0.67 / 0.46 (-30.9%) | 1.11 / 1.12 (+0.2%) | | |
+| f32, 8 | 20 | 10.398 / 11.831 (+13.8%) | 4.77 / 3.87 (-18.9%) | 8.36 / 7.62 (-8.9%) | | |
+| bf16, 8 | 20 | 17.015 / 19.756 (+16.1%) | 3.32 / 2.31 (-30.3%) | 4.52 / 4.38 (-3.1%) | | |
+| int8, 8 | 20 | 26.127 / 30.584 (+17.1%) | 2.17 / 1.34 (-38.3%) | 2.78 / 2.83 (+1.7%) | | |
+
+On 4 threads all three precisions improved cleanly with <0.4% spread and no overlap (`f32`: `6.141–6.155` vs
+`6.634–6.653`, `bf16`: `10.563–10.574` vs `11.742–11.744`, `int8`: `16.232–16.293` vs `18.399–18.419`). Unlike
+Sapphire Rapids Xeon where `vdpbf16ps` peaks below F32 FMA, Zen 5's full-rate `vdpbf16ps` (`1.84×` FMA) puts `bf16` at
+`1.77×` `f32` speed (`11.74` vs `6.64` RTFx on 4t) and `76–77%` of peak. Conversely, while `int8` sampling dropped
+`31–38%`, `int8` codec regressed slightly (`+0.2%` on 2t, `+1.3%` on 4t, `+1.7%` on 8t), matching the earlier EPYC
+Zen 5 observation that 6-row int8 tiles outperformed 8-row tiles in the codec. Both builds passed `kernels-check`;
+seeded `say` WAVs (`0a6682b` vs `2545155`) matched in length with SNR `85.5 dB` (`f32`), `29.9 dB` (`bf16`) and
+`7.6 dB` (`int8`).
+
 ### Open questions
+
+- On Ryzen 9 9950X (Zen 5), `int8` codec regressed slightly from `0a6682b` to `2545155` (`+1.3%` on 4t, `+1.7%` on 8t)
+  whereas Xeon w5-3423 gained `-7.6%` from the `8×48` VNNI tile (`48ee881`); check whether a `6×48` or `6×32` codec
+  tile recovers Zen 5 without losing on Xeon.
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
   against the official waveform, below the 0 dB bound. Its DiT and codec checks passed individually. The
