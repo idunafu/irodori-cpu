@@ -26,8 +26,7 @@ namespace avx512 {
 namespace {
 
 // A tile is 12 output rows by 32 output channels for F32/F16/BF16 (24 accumulators, two weight vectors and a
-// broadcast input), and 8 output rows by 48 output channels for int8 (24 int32 accumulators, three weight vectors;
-// float32 sums for multi-tap convolutions stay on the L1 stack and are updated once per tap).
+// broadcast input), and 8 output rows by 48 output channels for int8 (24 int32 accumulators, three weight vectors).
 constexpr int64_t kRows = 12;
 constexpr int64_t kRows8 = 8;
 constexpr int64_t kChunk = 96;
@@ -227,33 +226,30 @@ template <Format F> void tile(const Product & p, int64_t r0, int64_t nr, int64_t
     }
 }
 
-// Each term's integer sums, from -128 times the weights' sum, times the weights' and the input row's scales, added to
-// the float32 sums term after term, as the plain kernels add them. Using 8 rows by 48 output channels (C <= 3 ZMM
-// vectors) fills 24 ZMM accumulators with 3 vpdpbusd per input broadcast.
-template <int C>
-void tile_int8_cols(const Product & p, int64_t r0, int64_t nr, int64_t t, int64_t cols, const void * zeros, const float * zero_scale) {
+// One tap (term j) of an 8x48 int8 product over rows [r_begin, r_end) (at most kChunk rows so y stays in L1d).
+// Keeping the tap loop outside the row loop keeps one tap's weight panel (9-37 KB in the codec) hot in L1d across all
+// 12 row tiles while writing/accumulating directly into p.y with zero stack acc buffer.
+template <int C, bool FirstTap>
+void tap_int8_cols(const Product & p, int j, int64_t r_begin, int64_t r_end, int64_t t, int64_t cols,
+                   const void * zeros, const float * zero_scale) {
     const Packed & w = *p.w;
     const int64_t ot = tiles8(w.out), padded = blocks(w.in) * kBlock;
+    const Term & term = p.terms[j];
+    const size_t at = (size_t) (term.tap * ot + t);
+    const int8_t * wp = static_cast<const int8_t *>(w.values) + at * (size_t) padded * kCols8;
+
     __mmask16 mask[C];
-    __m512 bias[C];
+    __m512 bias[C], cv[C];
+    __m512i sum_init[C];
     UNROLL for (int c = 0; c < C; c++) {
         mask[c] = lanes(cols - c * 16);
-        bias[c] = _mm512_maskz_loadu_ps(mask[c], p.bias + t * kCols8 + c * 16);
+        if constexpr (FirstTap) bias[c] = _mm512_maskz_loadu_ps(mask[c], p.bias + t * kCols8 + c * 16);
+        cv[c] = _mm512_loadu_ps(w.scales.data() + at * kCols8 + c * 16);
+        sum_init[c] = _mm512_loadu_si512(w.sums.data() + at * kCols8 + c * 16);
     }
 
-    alignas(64) float acc[kRows8][C][16];
-    if (p.n_terms > 1) {
-        for (int64_t rr = 0; rr < nr; rr++) {
-            UNROLL for (int c = 0; c < C; c++) _mm512_store_ps(acc[rr][c], bias[c]);
-        }
-    }
-
-    for (int j = 0; j < p.n_terms; j++) {
-        const Term & term = p.terms[j];
-        const size_t at = (size_t) (term.tap * ot + t);
-        const int8_t * wp = static_cast<const int8_t *>(w.values) + at * (size_t) padded * kCols8;
-        __m512i sum_init[C];
-        UNROLL for (int c = 0; c < C; c++) sum_init[c] = _mm512_loadu_si512(w.sums.data() + at * kCols8 + c * 16);
+    for (int64_t r0 = r_begin; r0 < r_end; r0 += kRows8) {
+        const int64_t nr = std::min<int64_t>(kRows8, r_end - r0);
         __m512i iv[kRows8][C];
         UNROLL for (int rr = 0; rr < kRows8; rr++) {
             UNROLL for (int c = 0; c < C; c++) iv[rr][c] = sum_init[c];
@@ -289,41 +285,39 @@ void tile_int8_cols(const Product & p, int64_t r0, int64_t nr, int64_t t, int64_
                 }
             }
         }
-        __m512 cv[C];
-        UNROLL for (int c = 0; c < C; c++) cv[c] = _mm512_loadu_ps(w.scales.data() + at * kCols8 + c * 16);
-        if (p.n_terms == 1) {
-            UNROLL for (int rr = 0; rr < kRows8; rr++) {
-                if (rr >= nr) break;
-                const __m512 scale = _mm512_set1_ps(*xs[rr]);
-                float * yr = p.y + (r0 + rr - p.y_from) * p.y_stride + t * kCols8;
-                UNROLL for (int c = 0; c < C; c++) {
-                    _mm512_mask_storeu_ps(yr + c * 16, mask[c], _mm512_fmadd_ps(_mm512_cvtepi32_ps(iv[rr][c]), _mm512_mul_ps(cv[c], scale), bias[c]));
-                }
-            }
-            return;
-        }
         UNROLL for (int rr = 0; rr < kRows8; rr++) {
             if (rr >= nr) break;
             const __m512 scale = _mm512_set1_ps(*xs[rr]);
+            float * yr = p.y + (r0 + rr - p.y_from) * p.y_stride + t * kCols8;
             UNROLL for (int c = 0; c < C; c++) {
-                _mm512_store_ps(acc[rr][c], _mm512_fmadd_ps(_mm512_cvtepi32_ps(iv[rr][c]), _mm512_mul_ps(cv[c], scale), _mm512_load_ps(acc[rr][c])));
+                __m512 base;
+                if constexpr (FirstTap) {
+                    base = bias[c];
+                } else {
+                    base = _mm512_maskz_loadu_ps(mask[c], yr + c * 16);
+                }
+                _mm512_mask_storeu_ps(yr + c * 16, mask[c], _mm512_fmadd_ps(_mm512_cvtepi32_ps(iv[rr][c]), _mm512_mul_ps(cv[c], scale), base));
             }
         }
     }
-    for (int64_t rr = 0; rr < nr; rr++) {
-        float * yr = p.y + (r0 + rr - p.y_from) * p.y_stride + t * kCols8;
-        UNROLL for (int c = 0; c < C; c++) _mm512_mask_storeu_ps(yr + c * 16, mask[c], _mm512_load_ps(acc[rr][c]));
-    }
 }
 
-void tile_int8(const Product & p, int64_t r0, int64_t nr, int64_t t, const void * zeros, const float * zero_scale) {
+void run_int8_tile(const Product & p, int64_t r_begin, int64_t r_end, int64_t t, const void * zeros, const float * zero_scale) {
     const int64_t cols = std::min<int64_t>(kCols8, p.w->out - t * kCols8);
-    if (cols > 32) {
-        tile_int8_cols<3>(p, r0, nr, t, cols, zeros, zero_scale);
-    } else if (cols > 16) {
-        tile_int8_cols<2>(p, r0, nr, t, cols, zeros, zero_scale);
-    } else {
-        tile_int8_cols<1>(p, r0, nr, t, cols, zeros, zero_scale);
+    if (p.n_terms <= 0 || r_begin >= r_end) return;
+    const int64_t step = p.n_terms > 1 ? kChunk : (r_end - r_begin);
+    for (int64_t rb = r_begin; rb < r_end; rb += step) {
+        const int64_t re = std::min(r_end, rb + step);
+        if (cols > 32) {
+            tap_int8_cols<3, true>(p, 0, rb, re, t, cols, zeros, zero_scale);
+            for (int j = 1; j < p.n_terms; j++) tap_int8_cols<3, false>(p, j, rb, re, t, cols, zeros, zero_scale);
+        } else if (cols > 16) {
+            tap_int8_cols<2, true>(p, 0, rb, re, t, cols, zeros, zero_scale);
+            for (int j = 1; j < p.n_terms; j++) tap_int8_cols<2, false>(p, j, rb, re, t, cols, zeros, zero_scale);
+        } else {
+            tap_int8_cols<1, true>(p, 0, rb, re, t, cols, zeros, zero_scale);
+            for (int j = 1; j < p.n_terms; j++) tap_int8_cols<1, false>(p, j, rb, re, t, cols, zeros, zero_scale);
+        }
     }
 }
 
@@ -460,15 +454,18 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
         return;
     }
     const Format f = p.w->format;
-    const int64_t rows = f == Format::Int8 ? kRows8 : kRows;
+    if (f == Format::Int8) {
+        for (int64_t t = t_begin; t < t_end; t++) run_int8_tile(p, r_begin, r_end, t, zeros, zero_scale);
+        return;
+    }
     for (int64_t t = t_begin; t < t_end; t++) {
-        for (int64_t r = r_begin; r < r_end; r += rows) {
-            const int64_t nr = std::min(rows, r_end - r);
+        for (int64_t r = r_begin; r < r_end; r += kRows) {
+            const int64_t nr = std::min(kRows, r_end - r);
             switch (f) {
                 case Format::F32: tile<Format::F32>(p, r, nr, t, zeros); break;
                 case Format::F16: tile<Format::F16>(p, r, nr, t, zeros); break;
                 case Format::BF16: tile<Format::BF16>(p, r, nr, t, zeros); break;
-                case Format::Int8: tile_int8(p, r, nr, t, zeros, zero_scale); break;
+                case Format::Int8: break;
             }
         }
     }
