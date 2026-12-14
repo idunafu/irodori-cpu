@@ -92,32 +92,47 @@ void weigh_values(const float * const * s, int64_t nr, const float * v, int64_t 
     }
 }
 
-// Per head: its keys transposed to [head_dim][keys], so that 16 keys' scores fill a vector, and its values gathered
-// to [keys][head_dim]; then 8 queries at a time.
+// Each head's keys are transposed in blocks of 32. A query broadcast feeds two vectors of scores and 12 queries
+// share each pair of key vectors. The 24 accumulators fit beside the operands, as in the F32 products.
 void attention(const float * q, int64_t n_q, const float * k, const float * v, int64_t n_kv, int64_t heads,
                int64_t head_dim, float scale, float * y) {
     if (head_dim % 16 != 0 || head_dim > 128) throw std::logic_error("heads must be a multiple of 16 values, at most 128");
-    constexpr int64_t kQ = 8;
-    const int64_t width = heads * head_dim, padded = (n_kv + 15) / 16 * 16, vectors = head_dim / 16;
+    constexpr int64_t kQ = 12, kKeys = 32;
+    const int64_t width = heads * head_dim, padded = (n_kv + kKeys - 1) / kKeys * kKeys, vectors = head_dim / 16;
     parallel_for(heads, [&](int64_t h) {
-        std::vector<float> kt((size_t) (head_dim * padded), 0.0f), vh((size_t) (n_kv * head_dim)), s((size_t) (kQ * padded));
+        // The softmax masks the unused keys of the last block before either reduction.
+        thread_local std::vector<float> kt, vh, s;
+        kt.resize((size_t) (head_dim * padded));
+        vh.resize((size_t) (n_kv * head_dim));
+        s.resize((size_t) (kQ * padded));
         for (int64_t j = 0; j < n_kv; j++) {
             const float * kj = k + j * width + h * head_dim;
-            for (int64_t d = 0; d < head_dim; d++) kt[(size_t) (d * padded + j)] = kj[d];
+            float * col = kt.data() + j / kKeys * head_dim * kKeys + j % kKeys;
+            for (int64_t d = 0; d < head_dim; d++) col[d * kKeys] = kj[d];
             std::copy(v + j * width + h * head_dim, v + j * width + (h + 1) * head_dim, vh.begin() + j * head_dim);
         }
         for (int64_t r0 = 0; r0 < n_q; r0 += kQ) {
             const int64_t nr = std::min(kQ, n_q - r0);
             const float * qr[kQ];
             for (int64_t rr = 0; rr < kQ; rr++) qr[rr] = q + (r0 + std::min(rr, nr - 1)) * width + h * head_dim;
-            for (int64_t j = 0; j < padded; j += 16) {
-                __m512 acc[kQ];
-                UNROLL for (int rr = 0; rr < kQ; rr++) acc[rr] = _mm512_setzero_ps();
+            for (int64_t j = 0; j < padded; j += kKeys) {
+                __m512 acc0[kQ], acc1[kQ];
+                UNROLL for (int rr = 0; rr < kQ; rr++) acc0[rr] = acc1[rr] = _mm512_setzero_ps();
+                const float * block = kt.data() + j * head_dim;
                 for (int64_t d = 0; d < head_dim; d++) {
-                    const __m512 kv = _mm512_loadu_ps(&kt[(size_t) (d * padded + j)]);
-                    UNROLL for (int rr = 0; rr < kQ; rr++) acc[rr] = _mm512_fmadd_ps(_mm512_set1_ps(qr[rr][d]), kv, acc[rr]);
+                    const __m512 k0 = _mm512_loadu_ps(block + d * kKeys);
+                    const __m512 k1 = _mm512_loadu_ps(block + d * kKeys + 16);
+                    UNROLL for (int rr = 0; rr < kQ; rr++) {
+                        const __m512 x = _mm512_set1_ps(qr[rr][d]);
+                        acc0[rr] = _mm512_fmadd_ps(x, k0, acc0[rr]);
+                        acc1[rr] = _mm512_fmadd_ps(x, k1, acc1[rr]);
+                    }
                 }
-                UNROLL for (int rr = 0; rr < kQ; rr++) _mm512_storeu_ps(&s[(size_t) (rr * padded + j)], _mm512_mul_ps(acc[rr], _mm512_set1_ps(scale)));
+                UNROLL for (int rr = 0; rr < kQ; rr++) {
+                    float * row = s.data() + rr * padded + j;
+                    _mm512_storeu_ps(row, _mm512_mul_ps(acc0[rr], _mm512_set1_ps(scale)));
+                    _mm512_storeu_ps(row + 16, _mm512_mul_ps(acc1[rr], _mm512_set1_ps(scale)));
+                }
             }
             float inv[kQ];
             for (int64_t rr = 0; rr < nr; rr++) {
@@ -134,21 +149,21 @@ void attention(const float * q, int64_t n_q, const float * k, const float * v, i
                 }
                 inv[rr] = 1.0f / _mm512_reduce_add_ps(sum);
             }
-            const int rows = vectors <= 4 ? 4 : 2;
+            const int rows = vectors <= 4 ? 6 : 2;
             for (int64_t g = 0; g < nr; g += rows) {
                 const int64_t ng = std::min<int64_t>(rows, nr - g);
-                const float * sr[4];
-                float * yr[4];
+                const float * sr[6];
+                float * yr[6];
                 for (int64_t rr = 0; rr < rows; rr++) {
                     const int64_t r = g + std::min(rr, ng - 1);
                     sr[rr] = &s[(size_t) (r * padded)];
                     yr[rr] = y + (r0 + r) * width + h * head_dim;
                 }
                 switch (vectors) {
-                    case 1: weigh_values<1, 4>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 2: weigh_values<2, 4>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 3: weigh_values<3, 4>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
-                    case 4: weigh_values<4, 4>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
+                    case 1: weigh_values<1, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
+                    case 2: weigh_values<2, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
+                    case 3: weigh_values<3, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
+                    case 4: weigh_values<4, 6>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
                     case 5: weigh_values<5, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
                     case 6: weigh_values<6, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
                     case 7: weigh_values<7, 2>(sr, ng, vh.data(), n_kv, inv + g, yr); break;
