@@ -80,6 +80,7 @@ Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), lin
         }
         for (const char * w : {"ffn_gate", "ffn_up", "ffn_down"}) linears_.add(b + w);
     }
+    m_.release_weights({"duration."});
 }
 
 TokenLayout Duration::layout(const std::vector<int32_t> & ids) const {

@@ -52,6 +52,7 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
         reach = (reach + rates_[b] / 2 + rates_[b] - 1) / rates_[b];
     }
     reach_ = (int) (reach + (conv("codec.dec.conv_in").k - 1) / 2 + (conv("codec.dec.in_proj").k - 1) / 2);
+    m_.release_weights({"codec.dec."});
 }
 
 void Codec::add_conv(const std::string & name) {

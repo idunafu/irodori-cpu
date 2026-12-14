@@ -25,13 +25,14 @@ SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_
 
 const Linears & SpeakerEncoder::linears() const {
     if (!linears_) {
+        m_.prefetch_weights({"speaker."});
         linears_ = std::make_unique<Linears>(m_, k_, Precision::F32);
         linears_->add("speaker.in_proj.weight", "speaker.in_proj.bias");
         for (int64_t i = 0; i < layers_; i++) {
             const std::string b = "speaker.blk." + std::to_string(i) + ".";
             for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"}) linears_->add(b + w);
         }
-        m_.release();
+        m_.release_weights({"speaker."});
     }
     return *linears_;
 }

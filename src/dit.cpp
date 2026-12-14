@@ -72,6 +72,7 @@ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), 
             }
         }
     }
+    m_.release_weights({"dit."});
 }
 
 std::vector<float> Dit::condition(float t, float delta) const {

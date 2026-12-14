@@ -35,9 +35,14 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
 
 }  // namespace
 
+Synthesizer::Prefetch::Prefetch(const Gguf & model) {
+    // Hint asynchronous readahead only for the tensors packed at startup, skipping unused caption/prefix/encoder weights.
+    model.prefetch_weights({"text.blk.", "text.proj.", "duration.", "dit.", "codec.dec."});
+}
+
 Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
-    : m_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
-      codec_(model, kernels) {
+    : m_(model), prefetch_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels),
+      sampler_(dit_, model), codec_(model, kernels) {
     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
     tail_.window = (int) m_.u64("irodori-tts.tail.window");
     tail_.std_threshold = (float) m_.f64("irodori-tts.tail.std_threshold");
@@ -52,9 +57,6 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
         style_max_tokens_ = (int64_t) m_.u64("irodori-tts.style.max_tokens");
     }
     if (!m_.boolean("irodori-tts.duration.null_speaker")) throw std::runtime_error("the model has no null speaker, which the voice none speaks with");
-    // The packed copies hold the weights now. Kept, the file's pages raised the worker's peak resident memory to
-    // 4.33 GiB with a model file of 1.92 GB (development machine, 2026-12-10), against Muse's 5.5 GiB in all.
-    m_.release();
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
