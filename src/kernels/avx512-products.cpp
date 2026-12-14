@@ -120,14 +120,14 @@ struct Input {
         const int64_t in = w.in;
         const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(kChunk, (t + 4 * threads() - 1) / (4 * threads())));
         parallel_for((t + chunk - 1) / chunk, [&](int64_t c) {
-            float * tmp = (pre || (mod && w.format == Format::Int8)) ? t_pre_row.get(in) : nullptr;
+            float * tmp = ((pre || mod) && w.format == Format::Int8) ? t_pre_row.get(in) : nullptr;
             for (int64_t r = c * chunk; r < std::min(t, (c + 1) * chunk); r++) {
                 if (mod) {
                     round_modulated_row(w, x_in + r * in, *mod, tmp, bf16 ? bf16 + r * row : nullptr,
                                         u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
                 } else if (pre) {
-                    snake_row(x_in + r * in, tmp, in, *pre);
-                    round(w, r, tmp);
+                    snake_round_row(w, x_in + r * in, *pre, tmp, bf16 ? bf16 + r * row : nullptr,
+                                    u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
                 } else {
                     round(w, r, x_in + r * in);
                 }
@@ -454,13 +454,14 @@ void unit(const float * x, float * out, int64_t t, const ResidualUnit & u, const
         uint16_t * bf16 = w2.format == Format::BF16 ? t_unit_bf16.get(kChunk * even(mid)) : nullptr;
         uint8_t * u8 = w2.format == Format::Int8 ? t_unit_u8.get(kChunk * nb * kBlock) : nullptr;
         float * scales = w2.format == Format::Int8 ? t_unit_scales.get(kChunk) : nullptr;
-        float * snaked = t_unit_x.get(kChunk * std::max(mid, c));
-        for (int64_t i = 0; i < n; i++) {
-            float * s = snaked + i * mid;
-            snake_row(q1.y + i * mid, s, mid, u.snake2);
-            if (!rounds_input(w2)) continue;
-            round_row(w2, s, bf16 ? bf16 + i * even(mid) : nullptr, u8 ? u8 + i * nb * kBlock : nullptr,
-                      scales ? scales + i : nullptr);
+        float * snaked = t_unit_x.get(rounds_input(w2) ? std::max(mid, c) : kChunk * std::max(mid, c));
+        if (rounds_input(w2)) {
+            for (int64_t i = 0; i < n; i++) {
+                snake_round_row(w2, q1.y + i * mid, u.snake2, snaked, bf16 ? bf16 + i * even(mid) : nullptr,
+                                u8 ? u8 + i * nb * kBlock : nullptr, scales ? scales + i : nullptr);
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++) snake_row(q1.y + i * mid, snaked + i * mid, mid, u.snake2);
         }
         const void * x2 = bf16 ? (const void *) bf16 : u8 ? (const void *) u8 : (const void *) snaked;
         float * a = t_unit_a.get(kChunk * c);
@@ -468,14 +469,18 @@ void unit(const float * x, float * out, int64_t t, const ResidualUnit & u, const
         run_rows(q2, 0, n, 0, output_tiles(w2), zeros.data(), &zero_scale);
         const float * xr = x + r0 * c;
         float * yr = out + r0 * c;
-        for (int64_t i = 0; i < n * c; i += 16) {
-            const __mmask16 m = lanes(n * c - i);
-            _mm512_mask_storeu_ps(yr + i, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i)));
+        if (!next) {
+            for (int64_t i = 0; i < n * c; i += 16) {
+                const __mmask16 m = lanes(n * c - i);
+                _mm512_mask_storeu_ps(yr + i, m, _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i)));
+            }
+            return;
         }
-        if (!next) return;
         for (int64_t i = 0; i < n; i++) {
-            snake_row(yr + i * c, snaked, c, next->snake1);
-            after.round(*next->conv1, r0 + i, snaked);
+            add_snake_round_row(*next->conv1, xr + i * c, a + i * c, yr + i * c, next->snake1, snaked,
+                                after.bf16 ? after.bf16 + (r0 + i) * after.row : nullptr,
+                                after.u8 ? after.u8 + (r0 + i) * after.row : nullptr,
+                                after.scales ? after.scales + r0 + i : nullptr);
         }
     });
 }

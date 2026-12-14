@@ -150,14 +150,169 @@ inline __m512 sin2_ps(__m512 x) {
     return _mm512_mask_sub_ps(s2, _mm512_test_epi32_mask(q, _mm512_set1_epi32(1)), _mm512_set1_ps(1.0f), s2);
 }
 
-/** y[c] = the snake of x[c]; y may be x. */
+/** y[c] = the snake of x[c]; y may be x. Unrolled 2-way to interleave sin2_ps latency across both FMA pipes. */
 inline void snake_row(const float * x, float * y, int64_t c, const Snake & s) {
-    for (int64_t i = 0; i < c; i += 16) {
-        const __mmask16 m = c - i >= 16 ? (__mmask16) 0xffff : (__mmask16) ((1u << (c - i)) - 1);
+    int64_t i = 0;
+    for (; i + 32 <= c; i += 32) {
+        const __m512 v0 = _mm512_loadu_ps(x + i);
+        const __m512 v1 = _mm512_loadu_ps(x + i + 16);
+        const __m512 s0 = sin2_ps(_mm512_mul_ps(v0, _mm512_loadu_ps(s.alpha + i)));
+        const __m512 s1 = sin2_ps(_mm512_mul_ps(v1, _mm512_loadu_ps(s.alpha + i + 16)));
+        _mm512_storeu_ps(y + i, _mm512_fmadd_ps(s0, _mm512_loadu_ps(s.inv_alpha + i), v0));
+        _mm512_storeu_ps(y + i + 16, _mm512_fmadd_ps(s1, _mm512_loadu_ps(s.inv_alpha + i + 16), v1));
+    }
+    for (; i < c; i += 16) {
+        const __mmask16 m = lanes(c - i);
         const __m512 v = _mm512_maskz_loadu_ps(m, x + i);
         const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
         _mm512_mask_storeu_ps(y + i, m, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
     }
+}
+
+/**
+ * Snake fused directly into round_row(): BF16 converts in registers with zero intermediate writes; int8 tracks
+ * max(|y|) while writing one L1 row buffer `tmp` [in], skipping round_row's first pass. Matches snake_row() +
+ * round_row() to the bit.
+ */
+inline void snake_round_row(const Packed & w, const float * xr, const Snake & s, float * tmp,
+                            uint16_t * bf16, uint8_t * u8, float * scale) {
+    const int64_t in = w.in;
+    if (w.format == Format::BF16) {
+        int64_t i = 0;
+        for (; i + 32 <= in; i += 32) {
+            const __m512 v0 = _mm512_loadu_ps(xr + i);
+            const __m512 v1 = _mm512_loadu_ps(xr + i + 16);
+            const __m512 s0 = sin2_ps(_mm512_mul_ps(v0, _mm512_loadu_ps(s.alpha + i)));
+            const __m512 s1 = sin2_ps(_mm512_mul_ps(v1, _mm512_loadu_ps(s.alpha + i + 16)));
+            const __m512 y0 = _mm512_fmadd_ps(s0, _mm512_loadu_ps(s.inv_alpha + i), v0);
+            const __m512 y1 = _mm512_fmadd_ps(s1, _mm512_loadu_ps(s.inv_alpha + i + 16), v1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) _mm512_cvtneps_pbh(y0));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i + 16), (__m256i) _mm512_cvtneps_pbh(y1));
+        }
+        for (; i + 16 <= in; i += 16) {
+            const __m512 v = _mm512_loadu_ps(xr + i);
+            const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_loadu_ps(s.alpha + i)));
+            const __m512 y = _mm512_fmadd_ps(s2, _mm512_loadu_ps(s.inv_alpha + i), v);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) _mm512_cvtneps_pbh(y));
+        }
+        if (i < in) {
+            const __mmask16 m = lanes(in - i);
+            const __m512 v = _mm512_maskz_loadu_ps(m, xr + i);
+            const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
+            alignas(64) float tail[16];
+            _mm512_store_ps(tail, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
+            for (int64_t k = 0; i + k < in; k++) bf16[i + k] = bf16_bits(tail[k]);
+        }
+        if (even(in) > in) bf16[in] = 0;
+        return;
+    }
+    __m512 most0 = _mm512_setzero_ps(), most1 = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= in; i += 32) {
+        const __m512 v0 = _mm512_loadu_ps(xr + i);
+        const __m512 v1 = _mm512_loadu_ps(xr + i + 16);
+        const __m512 s0 = sin2_ps(_mm512_mul_ps(v0, _mm512_loadu_ps(s.alpha + i)));
+        const __m512 s1 = sin2_ps(_mm512_mul_ps(v1, _mm512_loadu_ps(s.alpha + i + 16)));
+        const __m512 y0 = _mm512_fmadd_ps(s0, _mm512_loadu_ps(s.inv_alpha + i), v0);
+        const __m512 y1 = _mm512_fmadd_ps(s1, _mm512_loadu_ps(s.inv_alpha + i + 16), v1);
+        _mm512_storeu_ps(tmp + i, y0);
+        _mm512_storeu_ps(tmp + i + 16, y1);
+        most0 = _mm512_max_ps(most0, _mm512_abs_ps(y0));
+        most1 = _mm512_max_ps(most1, _mm512_abs_ps(y1));
+    }
+    for (; i < in; i += 16) {
+        const __mmask16 m = lanes(in - i);
+        const __m512 v = _mm512_maskz_loadu_ps(m, xr + i);
+        const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
+        const __m512 y = _mm512_maskz_mov_ps(m, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
+        _mm512_mask_storeu_ps(tmp + i, m, y);
+        most0 = _mm512_max_ps(most0, _mm512_abs_ps(y));
+    }
+    const float m = _mm512_reduce_max_ps(_mm512_max_ps(most0, most1));
+    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
+    const __m128i offset = _mm_set1_epi8((char) 0x80);
+    for (int64_t j = 0; j < blocks(in) * kBlock; j += 16) {
+        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - j), tmp + j);
+        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + j), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
+    }
+    *scale = m / 127.0f;
+}
+
+/**
+ * Residual add (yr = xr + a) fused with snake + round_row for the next residual unit, keeping yr in registers so it is
+ * never read back. Matches separate add + snake_row + round_row to the bit.
+ */
+inline void add_snake_round_row(const Packed & w, const float * xr, const float * a, float * yr, const Snake & s,
+                                float * tmp, uint16_t * bf16, uint8_t * u8, float * scale) {
+    const int64_t in = w.in;
+    if (w.format == Format::BF16) {
+        int64_t i = 0;
+        for (; i + 32 <= in; i += 32) {
+            const __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + i), _mm512_loadu_ps(a + i));
+            const __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + i + 16), _mm512_loadu_ps(a + i + 16));
+            _mm512_storeu_ps(yr + i, v0);
+            _mm512_storeu_ps(yr + i + 16, v1);
+            const __m512 s0 = sin2_ps(_mm512_mul_ps(v0, _mm512_loadu_ps(s.alpha + i)));
+            const __m512 s1 = sin2_ps(_mm512_mul_ps(v1, _mm512_loadu_ps(s.alpha + i + 16)));
+            const __m512 y0 = _mm512_fmadd_ps(s0, _mm512_loadu_ps(s.inv_alpha + i), v0);
+            const __m512 y1 = _mm512_fmadd_ps(s1, _mm512_loadu_ps(s.inv_alpha + i + 16), v1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) _mm512_cvtneps_pbh(y0));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i + 16), (__m256i) _mm512_cvtneps_pbh(y1));
+        }
+        for (; i + 16 <= in; i += 16) {
+            const __m512 v = _mm512_add_ps(_mm512_loadu_ps(xr + i), _mm512_loadu_ps(a + i));
+            _mm512_storeu_ps(yr + i, v);
+            const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_loadu_ps(s.alpha + i)));
+            const __m512 y = _mm512_fmadd_ps(s2, _mm512_loadu_ps(s.inv_alpha + i), v);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(bf16 + i), (__m256i) _mm512_cvtneps_pbh(y));
+        }
+        if (i < in) {
+            const __mmask16 m = lanes(in - i);
+            const __m512 v = _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i));
+            _mm512_mask_storeu_ps(yr + i, m, v);
+            const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
+            alignas(64) float tail[16];
+            _mm512_store_ps(tail, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
+            for (int64_t k = 0; i + k < in; k++) bf16[i + k] = bf16_bits(tail[k]);
+        }
+        if (even(in) > in) bf16[in] = 0;
+        return;
+    }
+    __m512 most0 = _mm512_setzero_ps(), most1 = _mm512_setzero_ps();
+    int64_t i = 0;
+    for (; i + 32 <= in; i += 32) {
+        const __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(xr + i), _mm512_loadu_ps(a + i));
+        const __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(xr + i + 16), _mm512_loadu_ps(a + i + 16));
+        _mm512_storeu_ps(yr + i, v0);
+        _mm512_storeu_ps(yr + i + 16, v1);
+        const __m512 s0 = sin2_ps(_mm512_mul_ps(v0, _mm512_loadu_ps(s.alpha + i)));
+        const __m512 s1 = sin2_ps(_mm512_mul_ps(v1, _mm512_loadu_ps(s.alpha + i + 16)));
+        const __m512 y0 = _mm512_fmadd_ps(s0, _mm512_loadu_ps(s.inv_alpha + i), v0);
+        const __m512 y1 = _mm512_fmadd_ps(s1, _mm512_loadu_ps(s.inv_alpha + i + 16), v1);
+        _mm512_storeu_ps(tmp + i, y0);
+        _mm512_storeu_ps(tmp + i + 16, y1);
+        most0 = _mm512_max_ps(most0, _mm512_abs_ps(y0));
+        most1 = _mm512_max_ps(most1, _mm512_abs_ps(y1));
+    }
+    for (; i < in; i += 16) {
+        const __mmask16 m = lanes(in - i);
+        const __m512 v = _mm512_add_ps(_mm512_maskz_loadu_ps(m, xr + i), _mm512_maskz_loadu_ps(m, a + i));
+        _mm512_mask_storeu_ps(yr + i, m, v);
+        const __m512 s2 = sin2_ps(_mm512_mul_ps(v, _mm512_maskz_loadu_ps(m, s.alpha + i)));
+        const __m512 y = _mm512_maskz_mov_ps(m, _mm512_fmadd_ps(s2, _mm512_maskz_loadu_ps(m, s.inv_alpha + i), v));
+        _mm512_mask_storeu_ps(tmp + i, m, y);
+        most0 = _mm512_max_ps(most0, _mm512_abs_ps(y));
+    }
+    const float m = _mm512_reduce_max_ps(_mm512_max_ps(most0, most1));
+    const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
+    const __m128i offset = _mm_set1_epi8((char) 0x80);
+    for (int64_t j = 0; j < blocks(in) * kBlock; j += 16) {
+        const __m512 v = _mm512_maskz_loadu_ps(lanes(in - j), tmp + j);
+        const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + j), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
+    }
+    *scale = m / 127.0f;
 }
 
 }  // namespace irodori::avx512
