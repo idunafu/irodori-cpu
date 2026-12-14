@@ -44,6 +44,8 @@ private:
     const Kernels & k_;
     int latent_dim_, hop_, sample_rate_, reach_ = 0;
     std::vector<int64_t> rates_;
+    size_t split_block_ = 0;
+    std::vector<int64_t> halo_in_;  // halo needed in input frames of each block (and conv_out at rates_.size())
     std::map<std::string, Conv> convs_;
     mutable std::unique_ptr<float[]> buffers_[2];  // decode's, [kept_] each
     mutable int64_t kept_ = 0;
