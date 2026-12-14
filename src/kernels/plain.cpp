@@ -308,12 +308,16 @@ void add_gated(float * x, const float * d, const float * gate, int64_t rows, int
     }
 }
 
+void tanh_op(float * x, int64_t n) {
+    for (int64_t i = 0; i < n; i++) x[i] = std::tanh(x[i]);
+}
+
 }  // namespace
 
 const Kernels & plain_kernels() {
     static const Kernels k{"plain", Precision::F32, pack, conv1d, linear_group, conv_transpose, snake, snake_conv1d,
                            snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate, rms_norm_modulate,
-                           qk_norm_rope, add_gated};
+                           qk_norm_rope, add_gated, tanh_op};
     return k;
 }
 

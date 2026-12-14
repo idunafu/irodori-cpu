@@ -136,6 +136,21 @@ bool check_dit_ops(const Kernels & fast, const Kernels & plain) {
             ok = false;
         }
     }
+    {
+        std::vector<float> ta(4097), tb(4097);
+        for (size_t i = 0; i < ta.size(); i++) ta[i] = tb[i] = -8.0f + 16.0f * (float) i / (float) (ta.size() - 1);
+        for (float v : {-100.0f, -20.0f, -0.500001f, -0.5f, -0.499999f, -0.0f, 0.0f, 0.499999f, 0.5f, 0.500001f, 20.0f, 100.0f}) {
+            ta.push_back(v);
+            tb.push_back(v);
+        }
+        fast.tanh(ta.data(), (int64_t) ta.size());
+        plain.tanh(tb.data(), (int64_t) tb.size());
+        const double dt = snr(ta, tb);
+        if (!(dt >= 120)) {
+            std::printf("tanh FAILED SNR %.1f dB\n", dt);
+            ok = false;
+        }
+    }
     for (auto [heads, rope_heads, head_dim] : {std::tuple{20, 10, 64}, std::tuple{6, 6, 36}, std::tuple{4, 2, 18}}) {
         const int64_t frames = 7, rows = 2 * frames, dim = heads * head_dim;
         std::vector<float> q(rows * dim), k(rows * dim), qw(dim), kw(dim), rope(frames * head_dim);
@@ -194,6 +209,7 @@ int main() {
             };
             for (const Shape & s : {Shape{"linear", 1280, 200, 1, 1, 0, 37}, Shape{"linear", 70, 33, 1, 1, 0, 13},
                                     Shape{"linear odd", 65, 33, 1, 1, 0, 11}, Shape{"conv k7 d3", 96, 64, 7, 3, 0, 50},
+                                    Shape{"conv k7 out1", 96, 1, 7, 1, 0, 53}, Shape{"conv odd out1", 65, 1, 3, 1, 0, 19},
                                     Shape{"transposed s4", 96, 48, 8, 0, 4, 21}}) {
                 if (type == DType::Q8_0 && (s.in * s.out * s.k) % kQ8Block != 0) continue;
                 if (type == DType::Q8_0 && s.in % kQ8Block != 0) continue;

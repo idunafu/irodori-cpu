@@ -119,6 +119,11 @@ Kernels instrument() {
         original.add_gated(x, d, gate, rows, dim);
         record("add_gated", elapsed(start));
     };
+    k.tanh = [](auto x, auto n) {
+        const auto start = Clock::now();
+        original.tanh(x, n);
+        record("tanh", elapsed(start));
+    };
     return k;
 }
 

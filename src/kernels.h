@@ -152,6 +152,9 @@ struct Kernels {
 
     /** x[r, i] += d[r, i] * gate[i], for r < rows, i < dim. */
     void (*add_gated)(float * x, const float * d, const float * gate, int64_t rows, int64_t dim);
+
+    /** x[i] = tanh(x[i]), for i < n. */
+    void (*tanh)(float * x, int64_t n);
 };
 
 const Kernels & plain_kernels();
