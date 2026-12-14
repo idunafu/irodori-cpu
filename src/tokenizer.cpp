@@ -21,28 +21,29 @@ constexpr double kUnknownPenalty = 10.0;
 
 size_t utf8_length(unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }
 
-template <typename T> const T & array(const Gguf & m, const std::string & key) {
+template <typename T> const T & array(const Gguf & m, const char * key) {
     const auto it = m.values().find(key);
-    if (it == m.values().end()) throw std::runtime_error("the model has no " + key);
+    if (it == m.values().end()) throw std::runtime_error(std::string("the model has no ") + key);
     const T * a = std::get_if<T>(&it->second);
-    if (a == nullptr) throw std::runtime_error(key + " is not an array of the expected type");
+    if (a == nullptr) throw std::runtime_error(std::string(key) + " is not an array of the expected type");
     return *a;
 }
 
 }  // namespace
 
-Tokenizer::Tokenizer(const Gguf & m) {
+Tokenizer::Tokenizer(const Gguf & m)
+    : tokens_(array<std::vector<std::string>>(m, "irodori-tts.tokenizer.tokens")),
+      scores_(array<std::vector<double>>(m, "irodori-tts.tokenizer.scores")) {
     if (m.str("irodori-tts.tokenizer.model") != "unigram") {
         throw std::runtime_error("the tokenizer is " + m.str("irodori-tts.tokenizer.model") + ", not unigram");
     }
-    tokens_ = array<std::vector<std::string>>(m, "irodori-tts.tokenizer.tokens");
     // The model scores its own pieces; the added tokens past them never reach it.
-    scores_ = array<std::vector<double>>(m, "irodori-tts.tokenizer.scores");
     if (scores_.size() > tokens_.size()) throw std::runtime_error("the tokenizer has more scores than tokens");
     bos_ = (int32_t) m.u64("irodori-tts.tokenizer.bos_id");
     unknown_ = (int32_t) m.u64("irodori-tts.tokenizer.unknown_id");
+    ids_.reserve(tokens_.size());
     for (size_t i = 0; i < tokens_.size(); i++) {
-        ids_.emplace(tokens_[i], (int32_t) i);
+        ids_.emplace(std::string_view(tokens_[i]), (int32_t) i);
         longest_ = std::max(longest_, tokens_[i].size());
     }
     double lowest = 0;
@@ -100,7 +101,7 @@ void Tokenizer::encode_piece(const std::string & s, std::vector<int32_t> & ids) 
         const double till_here = best[start].score;
         bool covered = false;
         for (size_t length = 1; length <= longest_ && start + length <= n; length++) {
-            const auto it = ids_.find(s.substr(start, length));
+            const auto it = ids_.find(std::string_view(s.data() + start, length));
             if (it == ids_.end() || (size_t) it->second >= scores_.size()) continue;
             PathEnd & end = best[start + length];
             const double score = till_here + scores_[(size_t) it->second];

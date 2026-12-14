@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +17,7 @@ namespace irodori {
  */
 class Tokenizer {
 public:
+    /** Borrows the token and score arrays from `model`, so `model` must outlive the Tokenizer. */
     explicit Tokenizer(const Gguf & model);
 
     /** The ids of normalized text after <s>, with no end token, as the runtime's batch_encode() gives them. */
@@ -24,9 +26,9 @@ public:
 private:
     void encode_piece(const std::string & piece, std::vector<int32_t> & ids) const;
 
-    std::vector<std::string> tokens_;
-    std::vector<double> scores_;
-    std::unordered_map<std::string, int32_t> ids_;
+    const std::vector<std::string> & tokens_;
+    const std::vector<double> & scores_;
+    std::unordered_map<std::string_view, int32_t> ids_;
     std::vector<int32_t> added_[256];  // the added tokens by their first byte
     size_t longest_ = 0;
     double unknown_score_ = 0;
