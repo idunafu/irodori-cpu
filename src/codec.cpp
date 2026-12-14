@@ -68,6 +68,7 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
             break;
         }
     }
+    m_.release_weights({"codec.dec."});
 }
 
 void Codec::add_conv(const std::string & name) {

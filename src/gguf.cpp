@@ -1,7 +1,9 @@
 #include "gguf.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -196,6 +198,72 @@ Gguf::~Gguf() {
 void Gguf::release() const {
     // The pages of a private read-only file mapping are dropped and read from the file again on the next access.
     if (map_ && madvise(map_, size_, MADV_DONTNEED) != 0) throw std::runtime_error("cannot release the pages of " + path_);
+}
+
+void Gguf::prefetch(const void * ptr, size_t bytes) const {
+    if (!map_ || bytes == 0) return;
+    const auto base = reinterpret_cast<uintptr_t>(map_);
+    const auto lo = reinterpret_cast<uintptr_t>(ptr);
+    if (lo < base || lo >= base + size_) return;
+    const uintptr_t hi = lo + std::min<size_t>(bytes, (base + size_) - lo);
+    static const uintptr_t page = (uintptr_t) std::max<long>(4096, sysconf(_SC_PAGESIZE));
+    const uintptr_t a = lo & ~(page - 1);
+    const uintptr_t b = std::min((hi + page - 1) & ~(page - 1), base + size_);
+    if (b > a) (void) madvise(reinterpret_cast<void *>(a), b - a, MADV_WILLNEED);
+}
+
+namespace {
+
+std::vector<std::pair<uintptr_t, uintptr_t>> weight_ranges(const std::map<std::string, Tensor> & tensors,
+                                                           std::initializer_list<const char *> prefixes,
+                                                           size_t merge_gap) {
+    constexpr size_t kMinWeightBytes = 64 * 1024;
+    std::vector<std::pair<uintptr_t, uintptr_t>> runs;
+    for (const auto & [name, t] : tensors) {
+        if (t.bytes < kMinWeightBytes) continue;
+        if (name.size() >= 5 && name.compare(name.size() - 5, 5, ".embd") == 0) continue;
+        bool match = false;
+        for (const char * p : prefixes) {
+            if (name.rfind(p, 0) == 0) {
+                match = true;
+                break;
+            }
+        }
+        if (!match) continue;
+        const auto lo = reinterpret_cast<uintptr_t>(t.data);
+        runs.push_back({lo, lo + t.bytes});
+    }
+    std::sort(runs.begin(), runs.end());
+    std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+    for (const auto & r : runs) {
+        if (!merged.empty() && r.first <= merged.back().second + merge_gap) {
+            merged.back().second = std::max(merged.back().second, r.second);
+        } else {
+            merged.push_back(r);
+        }
+    }
+    return merged;
+}
+
+}  // namespace
+
+void Gguf::prefetch_weights(std::initializer_list<const char *> prefixes) const {
+    if (!map_) return;
+    for (const auto & [lo, hi] : weight_ranges(tensors_, prefixes, 256 * 1024)) {
+        prefetch(reinterpret_cast<const void *>(lo), hi - lo);
+    }
+}
+
+void Gguf::release_weights(std::initializer_list<const char *> prefixes) const {
+    if (!map_) return;
+    static const uintptr_t page = (uintptr_t) std::max<long>(4096, sysconf(_SC_PAGESIZE));
+    const auto base = reinterpret_cast<uintptr_t>(map_);
+    // Only merge ranges that already touch on the same page so interleaved small F32 norms/biases stay resident.
+    for (const auto & [lo, hi] : weight_ranges(tensors_, prefixes, 0)) {
+        const uintptr_t a = std::max(base, (lo + page - 1) & ~(page - 1));
+        const uintptr_t b = std::min(base + size_, hi & ~(page - 1));
+        if (b > a) (void) madvise(reinterpret_cast<void *>(a), b - a, MADV_DONTNEED);
+    }
 }
 
 const Tensor & Gguf::tensor(const std::string & name) const {

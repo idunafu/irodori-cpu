@@ -83,7 +83,12 @@ public:
     int default_steps() const { return sampler_.default_steps(); }
 
 private:
+    struct Prefetch {
+        explicit Prefetch(const Gguf & model);
+    };
+
     const Gguf & m_;
+    Prefetch prefetch_;
     TextEncoder text_;
     SpeakerEncoder speaker_;
     Duration duration_;

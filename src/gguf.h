@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <variant>
@@ -56,6 +57,15 @@ public:
      * need them; a tensor read later is read from the file again.
      */
     void release() const;
+
+    /** Best-effort asynchronous readahead for [ptr, ptr + bytes) inside the mapping. */
+    void prefetch(const void * ptr, size_t bytes) const;
+
+    /** Asynchronous readahead for merged weight ranges (tensors >= 64 KB matching any prefix, excluding *.embd). */
+    void prefetch_weights(std::initializer_list<const char *> prefixes) const;
+
+    /** Drops only packed weight pages (tensors >= 64 KB matching any prefix, excluding *.embd), keeping small norms. */
+    void release_weights(std::initializer_list<const char *> prefixes) const;
 
     const std::map<std::string, Tensor> & tensors() const { return tensors_; }
     const std::map<std::string, Value> & values() const { return values_; }
