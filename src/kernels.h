@@ -107,6 +107,9 @@ struct Kernels {
     void (*swiglu)(float * a, const float * b, int64_t n);
 
     void (*sigmoid_gate)(float * y, const float * g, int64_t n);
+
+    /** x[i] = tanh(x[i]), for i < n. */
+    void (*tanh)(float * x, int64_t n);
 };
 
 const Kernels & plain_kernels();

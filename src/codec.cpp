@@ -139,7 +139,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
     if (out.out != 1) throw std::runtime_error("codec.dec.conv_out does not give one channel");
     std::vector<float> samples((size_t) t);
     snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
-    for (float & s : samples) s = std::tanh(s);
+    k_.tanh(samples.data(), t);
     return samples;
 }
 

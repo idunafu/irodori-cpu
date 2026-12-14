@@ -47,6 +47,26 @@ __m512 sigmoid_ps(__m512 x) {
     return _mm512_div_ps(one, _mm512_add_ps(one, exp_ps(_mm512_sub_ps(_mm512_setzero_ps(), x))));
 }
 
+// Accurate to < 2 ulp over all floats: (1 - exp(-2|x|)) / (1 + exp(-2|x|)) for |x| >= 0.5 (no cancellation),
+// degree-15 odd Taylor polynomial for |x| < 0.5.
+__m512 tanh_ps(__m512 x) {
+    const __m512 ax = _mm512_abs_ps(x);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 e = exp_ps(_mm512_mul_ps(_mm512_set1_ps(-2.0f), ax));
+    const __m512 hi = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+    const __m512 x2 = _mm512_mul_ps(ax, ax);
+    __m512 p = _mm512_fmadd_ps(x2, _mm512_set1_ps(21844.0f / 6081075.0f), _mm512_set1_ps(-1382.0f / 155925.0f));
+    p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(62.0f / 2835.0f));
+    p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(-17.0f / 315.0f));
+    p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(2.0f / 15.0f));
+    p = _mm512_fmadd_ps(p, x2, _mm512_set1_ps(-1.0f / 3.0f));
+    const __m512 lo = _mm512_fmadd_ps(_mm512_mul_ps(p, x2), ax, ax);
+    const __mmask16 small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.5f), _CMP_LT_OQ);
+    const __m512 mag = _mm512_mask_blend_ps(small, hi, lo);
+    const __m512i sign = _mm512_and_si512(_mm512_castps_si512(x), _mm512_set1_epi32((int) 0x80000000u));
+    return _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(mag), sign));
+}
+
 /** f(i) for the vectors of [0, n), the last masked, cut into chunks for the threads. */
 template <typename F> void elementwise(int64_t n, F && f) {
     constexpr int64_t chunk = 16 * 1024;
@@ -65,6 +85,12 @@ void swiglu(float * a, const float * b, int64_t n) {
 void sigmoid_gate(float * y, const float * g, int64_t n) {
     elementwise(n, [&](int64_t i, __mmask16 m) {
         _mm512_mask_storeu_ps(y + i, m, _mm512_mul_ps(_mm512_maskz_loadu_ps(m, y + i), sigmoid_ps(_mm512_maskz_loadu_ps(m, g + i))));
+    });
+}
+
+void tanh_op(float * x, int64_t n) {
+    elementwise(n, [&](int64_t i, __mmask16 m) {
+        _mm512_mask_storeu_ps(x + i, m, tanh_ps(_mm512_maskz_loadu_ps(m, x + i)));
     });
 }
 
@@ -175,7 +201,7 @@ void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha
 
 const Kernels & avx512_kernels() {
     static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::conv_transpose, avx512::snake,
-                           avx512::snake_conv1d, avx512::snake_conv_transpose, avx512::residual_units, attention, swiglu, sigmoid_gate};
+                           avx512::snake_conv1d, avx512::snake_conv_transpose, avx512::residual_units, attention, swiglu, sigmoid_gate, tanh_op};
     return k;
 }
 

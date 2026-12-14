@@ -77,6 +77,20 @@ int main() {
             continue;
         }
         const Kernels & plain = plain_kernels();
+        if (p == Precision::F32) {
+            std::vector<float> ta(4097), tb(4097);
+            for (size_t i = 0; i < ta.size(); i++) ta[i] = tb[i] = -8.0f + 16.0f * (float) i / (float) (ta.size() - 1);
+            for (float v : {-100.0f, -20.0f, -0.500001f, -0.5f, -0.499999f, -0.0f, 0.0f, 0.499999f, 0.5f, 0.500001f, 20.0f, 100.0f}) {
+                ta.push_back(v);
+                tb.push_back(v);
+            }
+            fast.tanh(ta.data(), (int64_t) ta.size());
+            plain.tanh(tb.data(), (int64_t) tb.size());
+            const double dt = snr(ta, tb);
+            const bool pass = dt >= 120;
+            ok = ok && pass;
+            std::printf("tanh %s SNR %.1f dB\n", pass ? "ok" : "FAILED", dt);
+        }
         for (DType type : {DType::F32, DType::F16, DType::Q8_0}) {
             // in 96 and 1280 are whole blocks; 70 is not, as the speaker encoder's 1996 is not.
             struct Shape {
@@ -84,6 +98,7 @@ int main() {
                 int64_t in, out, k, dilation, stride, t;
             };
             for (const Shape & s : {Shape{"linear", 1280, 200, 1, 1, 0, 37}, Shape{"linear", 70, 33, 1, 1, 0, 13}, Shape{"conv k7 d3", 96, 64, 7, 3, 0, 50},
+                                    Shape{"conv k7 out1", 96, 1, 7, 1, 0, 53}, Shape{"conv odd out1", 65, 1, 3, 1, 0, 19},
                                     Shape{"transposed s4", 96, 48, 8, 0, 4, 21}}) {
                 if (type == DType::Q8_0 && (s.in * s.out * s.k) % kQ8Block != 0) continue;
                 if (type == DType::Q8_0 && s.in % kQ8Block != 0) continue;

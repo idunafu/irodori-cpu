@@ -267,9 +267,136 @@ void tile_int8(const Product & p, int64_t r0, int64_t nr, int64_t t, const void 
     }
 }
 
+// Single-output-channel convolution (codec.dec.conv_out, 96 -> 1 k=7): dense weight extraction avoids 128-byte
+// strided weight loads and uses all 16/32/64 SIMD lanes across `in` instead of leaving 15 of 16 output lanes masked.
+void run_rows_out1(const Product & p, int64_t r_begin, int64_t r_end, const void * zeros, const float * zero_scale) {
+    const Packed & w = *p.w;
+    const Format f = w.format;
+    const float bias0 = p.bias[0];
+    if (f == Format::Int8) {
+        const int64_t ot = tiles(w.out), padded_in = blocks(w.in) * kBlock;
+        const int64_t padded64 = (padded_in + 63) / 64 * 64;
+        std::vector<int8_t> w_flat((size_t) p.n_terms * (size_t) padded64, 0);
+        int32_t w_sum[8];
+        float w_scale[8];
+        for (int j = 0; j < p.n_terms; j++) {
+            const size_t at = (size_t) (p.terms[j].tap * ot);
+            const int8_t * wp = static_cast<const int8_t *>(w.values) + at * (size_t) padded_in * kCols;
+            int8_t * dst = w_flat.data() + (size_t) j * (size_t) padded64;
+            for (int64_t k = 0; k < padded_in; k += 4) std::memcpy(dst + k, wp + k * kCols, 4);
+            w_sum[j] = w.sums[at * kCols];
+            w_scale[j] = w.scales[at * kCols];
+        }
+        for (int64_t r = r_begin; r < r_end; r += 4) {
+            const int64_t nr = std::min<int64_t>(4, r_end - r);
+            float acc[4] = {bias0, bias0, bias0, bias0};
+            for (int j = 0; j < p.n_terms; j++) {
+                const uint8_t * xr[4];
+                const float * xs[4];
+                term_rows<4>(p.terms[j], r, nr, padded_in, zeros, xr, p.x_scales, zero_scale, xs);
+                const int8_t * wf = w_flat.data() + (size_t) j * (size_t) padded64;
+                __m512i iv[4] = {_mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512()};
+                int64_t k = 0;
+                for (; k + 64 <= padded_in; k += 64) {
+                    const __m512i wv = _mm512_loadu_si512(wf + k);
+                    UNROLL for (int rr = 0; rr < 4; rr++) iv[rr] = _mm512_dpbusd_epi32(iv[rr], _mm512_loadu_si512(xr[rr] + k), wv);
+                }
+                if (k < padded_in) {
+                    const __m512i wv = _mm512_loadu_si512(wf + k);
+                    UNROLL for (int rr = 0; rr < 4; rr++) {
+                        const __m512i xv = _mm512_zextsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xr[rr] + k)));
+                        iv[rr] = _mm512_dpbusd_epi32(iv[rr], xv, wv);
+                    }
+                }
+                const int32_t init = w_sum[j];
+                const float ws = w_scale[j];
+                UNROLL for (int rr = 0; rr < 4; rr++) {
+                    if (rr >= nr) break;
+                    const int32_t sum = init + _mm512_reduce_add_epi32(iv[rr]);
+                    acc[rr] = std::fma((float) sum, ws * (*xs[rr]), acc[rr]);
+                }
+            }
+            for (int64_t rr = 0; rr < nr; rr++) p.y[r + rr - p.y_from] = acc[rr];
+        }
+        return;
+    }
+    if (f == Format::BF16) {
+        const int64_t ot = tiles(w.out), in2 = even(w.in), padded = (in2 + 31) / 32 * 32;
+        std::vector<uint16_t> w_flat((size_t) p.n_terms * (size_t) padded, 0);
+        for (int j = 0; j < p.n_terms; j++) {
+            const uint16_t * wp = static_cast<const uint16_t *>(w.values) + (p.terms[j].tap * ot) * in2 * kCols;
+            uint16_t * dst = w_flat.data() + (size_t) j * (size_t) padded;
+            for (int64_t i = 0; i < in2; i += 2) {
+                dst[i] = wp[i * kCols];
+                dst[i + 1] = wp[i * kCols + 1];
+            }
+        }
+        const int64_t bytes = row_bytes(w);
+        for (int64_t r = r_begin; r < r_end; r += 4) {
+            const int64_t nr = std::min<int64_t>(4, r_end - r);
+            __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+            for (int j = 0; j < p.n_terms; j++) {
+                const uint8_t * xr[4];
+                term_rows<4>(p.terms[j], r, nr, bytes, zeros, xr);
+                const uint16_t * wf = w_flat.data() + (size_t) j * (size_t) padded;
+                int64_t i = 0;
+                for (; i + 32 <= in2; i += 32) {
+                    const __m512bh wv = (__m512bh) _mm512_loadu_si512(wf + i);
+                    UNROLL for (int rr = 0; rr < 4; rr++) {
+                        acc[rr] = _mm512_dpbf16_ps(acc[rr], wv, (__m512bh) _mm512_loadu_si512(xr[rr] + i * 2));
+                    }
+                }
+                if (i < in2) {
+                    const __mmask32 m = (__mmask32) ((1u << (in2 - i)) - 1);
+                    const __m512bh wv = (__m512bh) _mm512_loadu_si512(wf + i);
+                    UNROLL for (int rr = 0; rr < 4; rr++) {
+                        acc[rr] = _mm512_dpbf16_ps(acc[rr], wv, (__m512bh) _mm512_maskz_loadu_epi16(m, xr[rr] + i * 2));
+                    }
+                }
+            }
+            for (int64_t rr = 0; rr < nr; rr++) p.y[r + rr - p.y_from] = bias0 + _mm512_reduce_add_ps(acc[rr]);
+        }
+        return;
+    }
+    const int64_t ot = tiles(w.out), padded = (w.in + 15) / 16 * 16;
+    std::vector<float> w_flat((size_t) p.n_terms * (size_t) padded, 0.0f);
+    for (int j = 0; j < p.n_terms; j++) {
+        float * dst = w_flat.data() + (size_t) j * (size_t) padded;
+        if (f == Format::F16) {
+            const uint16_t * wp = static_cast<const uint16_t *>(w.values) + (p.terms[j].tap * ot) * w.in * kCols;
+            for (int64_t i = 0; i < w.in; i++) dst[i] = f16_to_f32(wp[i * kCols]);
+        } else {
+            const float * wp = static_cast<const float *>(w.values) + (p.terms[j].tap * ot) * w.in * kCols;
+            for (int64_t i = 0; i < w.in; i++) dst[i] = wp[i * kCols];
+        }
+    }
+    const int64_t bytes = row_bytes(w);
+    for (int64_t r = r_begin; r < r_end; r += 4) {
+        const int64_t nr = std::min<int64_t>(4, r_end - r);
+        __m512 acc[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
+        for (int j = 0; j < p.n_terms; j++) {
+            const uint8_t * xr[4];
+            term_rows<4>(p.terms[j], r, nr, bytes, zeros, xr);
+            const float * wf = w_flat.data() + (size_t) j * (size_t) padded;
+            for (int64_t i = 0; i < w.in; i += 16) {
+                const __mmask16 m = lanes(w.in - i);
+                const __m512 wv = _mm512_loadu_ps(wf + i);
+                UNROLL for (int rr = 0; rr < 4; rr++) {
+                    acc[rr] = _mm512_fmadd_ps(wv, _mm512_maskz_loadu_ps(m, reinterpret_cast<const float *>(xr[rr]) + i), acc[rr]);
+                }
+            }
+        }
+        for (int64_t rr = 0; rr < nr; rr++) p.y[r + rr - p.y_from] = bias0 + _mm512_reduce_add_ps(acc[rr]);
+    }
+}
+
 /** The tiles of p's output columns t_begin to t_end over rows r_begin to r_end. */
 void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin, int64_t t_end, const void * zeros,
               const float * zero_scale) {
+    if (p.w->out == 1 && p.y_stride == 1 && t_begin == 0 && t_end == 1) {
+        run_rows_out1(p, r_begin, r_end, zeros, zero_scale);
+        return;
+    }
     const Format f = p.w->format;
     const int64_t rows = f == Format::Int8 ? kRows8 : kRows;
     for (int64_t t = t_begin; t < t_end; t++) {

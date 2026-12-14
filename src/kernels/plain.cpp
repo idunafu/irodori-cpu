@@ -229,11 +229,15 @@ void sigmoid_gate(float * y, const float * g, int64_t n) {
     for (int64_t i = 0; i < n; i++) y[i] *= 1.0f / (1.0f + std::exp(-g[i]));
 }
 
+void tanh_op(float * x, int64_t n) {
+    for (int64_t i = 0; i < n; i++) x[i] = std::tanh(x[i]);
+}
+
 }  // namespace
 
 const Kernels & plain_kernels() {
     static const Kernels k{"plain", Precision::F32, pack, conv1d, conv_transpose, snake, snake_conv1d,
-                           snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate};
+                           snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate, tanh_op};
     return k;
 }
 
