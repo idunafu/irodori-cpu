@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -26,9 +27,11 @@ struct Timing {
 };
 
 Kernels original;
+std::mutex timings_mu;
 std::map<std::string, Timing> timings;
 
 void record(const std::string & name, double seconds, double macs = 0) {
+    std::lock_guard<std::mutex> lock(timings_mu);
     Timing & t = timings[name];
     t.calls++;
     t.seconds += seconds;

@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
 
+#include "parallel.h"
 #include "stages.h"
 
 namespace irodori {
@@ -42,7 +44,9 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
     // From the last layer to the first, the samples beyond a frame's own that a layer's output depends on: a convolution
     // of width k and dilation d adds (k - 1) d / 2, and a transposed convolution of stride s, which gives each half of an
     // output frame from its input frame and one neighbour, turns r samples into ceil((r + s / 2) / s) input frames.
+    halo_in_.resize(rates_.size() + 1);
     int64_t reach = (conv("codec.dec.conv_out").k - 1) / 2;
+    halo_in_[rates_.size()] = reach;
     for (size_t b = rates_.size(); b-- > 0;) {
         const std::string blk = "codec.dec.blk." + std::to_string(b);
         for (int j = 0, dilation = 1; j < kResidualUnits; j++, dilation *= 3) {
@@ -50,8 +54,20 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
             reach += (conv(blk + ".res." + std::to_string(j) + ".conv2").k - 1) / 2;
         }
         reach = (reach + rates_[b] / 2 + rates_[b] - 1) / rates_[b];
+        halo_in_[b] = reach;
     }
     reach_ = (int) (reach + (conv("codec.dec.conv_in").k - 1) / 2 + (conv("codec.dec.in_proj").k - 1) / 2);
+    // Run the high-rate suffix (blk.2 -> blk.3 -> conv_out -> tanh on v5, where activations expand to ~18 MB/s) in
+    // cache-resident time chunks so those layers stay in L2/L3 instead of streaming through DRAM.
+    split_block_ = rates_.size();
+    for (size_t b = 1; b < rates_.size(); b++) {
+        int64_t stride = 1;
+        for (size_t k = b; k < rates_.size(); k++) stride *= rates_[k];
+        if (stride <= 32 && halo_in_[b] <= 16) {
+            split_block_ = b;
+            break;
+        }
+    }
 }
 
 void Codec::add_conv(const std::string & name) {
@@ -78,18 +94,18 @@ Snake Codec::snake(const std::string & name) const {
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {
     if (latent.size() % latent_dim_ != 0) throw std::runtime_error("the latent is not whole frames");
     int64_t t = (int64_t) latent.size() / latent_dim_;
+    if (t == 0) return {};
     const Conv & in_proj = conv("codec.dec.in_proj");
     if (in_proj.in != latent_dim_) throw std::runtime_error("codec.dec.in_proj does not read the latent");
     const Conv & conv_in = conv("codec.dec.conv_in");
+    const size_t prefix_blocks = (!stage && split_block_ < rates_.size()) ? split_block_ : rates_.size();
     int64_t most = t * std::max(in_proj.out, conv_in.out);
-    for (size_t b = 0, s = 1; b < rates_.size(); b++) {
+    for (size_t b = 0, s = 1; b < prefix_blocks; b++) {
         s *= rates_[b];
         most = std::max(most, t * (int64_t) s * conv("codec.dec.blk." + std::to_string(b) + ".up").out);
     }
-    // Two buffers of the largest layer's output, reused by every layer and left uninitialized, since each kernel writes
-    // all of its output: a zero-filled vector for each layer took 23% of the codec's time at int8 under 1.5 CPUs.
-    // They are kept between sentences and grown as needed: allocated for each, they were faulted in afresh, 5% of the
-    // codec's time there (2026-12-13).
+    // Two buffers of the largest unchunked layer's output, reused by every layer and left uninitialized, since each
+    // kernel writes all of its output.
     if (most > kept_) {
         for (auto & b : buffers_) b.reset(new float[(size_t) most]);
         kept_ = most;
@@ -115,7 +131,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
     int64_t c = conv_in.out;
     report("codec_conv_in", x, c);
 
-    for (size_t b = 0; b < rates_.size(); b++) {
+    for (size_t b = 0; b < prefix_blocks; b++) {
         const std::string blk = "codec.dec.blk." + std::to_string(b);
         const Conv & up = conv(blk + ".up");
         if (up.in != c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
@@ -137,9 +153,116 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
 
     const Conv & out = conv("codec.dec.conv_out");
     if (out.out != 1) throw std::runtime_error("codec.dec.conv_out does not give one channel");
-    std::vector<float> samples((size_t) t);
-    snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
-    k_.tanh(samples.data(), t);
+    if (prefix_blocks == rates_.size()) {
+        std::vector<float> samples((size_t) t);
+        snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
+        k_.tanh(samples.data(), t);
+        return samples;
+    }
+
+    // Prepare the suffix blocks' metadata and count their true (unpadded) multiply-adds once.
+    struct SuffixBlock {
+        int64_t rate;
+        Snake up_snake;
+        const Conv * up;
+        ResidualUnit units[kResidualUnits];
+    };
+    std::vector<SuffixBlock> suffix;
+    int64_t suffix_t = t, suffix_c = c;
+    for (size_t b = prefix_blocks; b < rates_.size(); b++) {
+        const std::string blk = "codec.dec.blk." + std::to_string(b);
+        const Conv & up = conv(blk + ".up");
+        if (up.in != suffix_c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
+        count_macs((double) suffix_t * rates_[b] * 2 * suffix_c * up.out);
+        suffix_t *= rates_[b];
+        suffix_c = up.out;
+        SuffixBlock sb{rates_[b], snake(blk + ".snake"), &up, {}};
+        for (int j = 0, dilation = 1; j < kResidualUnits; j++, dilation *= 3) {
+            const std::string res = blk + ".res." + std::to_string(j);
+            const Conv & conv1 = conv(res + ".conv1"), & conv2 = conv(res + ".conv2");
+            count_macs((double) suffix_t * (conv1.in * conv1.out * conv1.k + conv2.in * conv2.out * conv2.k));
+            sb.units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias, dilation, snake(res + ".snake2"), &conv2.w, conv2.bias};
+        }
+        suffix.push_back(sb);
+    }
+    count_macs((double) suffix_t * out.in * out.out * out.k);
+    const Snake out_snake = snake("codec.dec.out_snake");
+
+    // Choose a time chunk in prefix_blocks' output frames that keeps all threads' working buffers inside L3 while
+    // keeping halo overlap small, and round the chunk count to a multiple of threads() so every thread gets the same
+    // number of balanced chunks with no tail stall.
+    const int64_t halo0 = halo_in_[prefix_blocks];
+    const int64_t workers = std::max<int64_t>(1, threads());
+    const int64_t max_chunk = workers >= 6 ? 256 : 384;
+    int64_t n_chunks = std::max<int64_t>(1, (t + max_chunk - 1) / max_chunk);
+    if (workers > 1 && t >= 64 * workers) {
+        n_chunks = std::max(2 * workers, (n_chunks + workers - 1) / workers * workers);
+        n_chunks = std::min(n_chunks, std::max<int64_t>(workers, t / 64));
+        if (n_chunks > workers) n_chunks = (n_chunks / workers) * workers;
+    }
+    const int64_t chunk_max_in = (t + n_chunks - 1) / n_chunks;
+    int64_t max_chunk_elems = (chunk_max_in + 2 * halo0) * c;
+    {
+        int64_t max_len = chunk_max_in + 2 * halo0;
+        for (size_t i = 0; i < suffix.size(); i++) {
+            max_len *= suffix[i].rate;
+            max_chunk_elems = std::max(max_chunk_elems, max_len * suffix[i].up->out);
+        }
+    }
+
+    std::vector<float> samples((size_t) suffix_t);
+    const float * base_x = x;
+    parallel_for(n_chunks, [&](int64_t ch) {
+        thread_local std::unique_ptr<float[]> t_buf[2];
+        thread_local int64_t t_cap = 0;
+        if (max_chunk_elems > t_cap) {
+            for (auto & b : t_buf) b.reset(new float[(size_t) max_chunk_elems]);
+            t_cap = max_chunk_elems;
+        }
+        float * ca = t_buf[0].get();
+        float * cb = t_buf[1].get();
+        const int64_t i0 = ch * t / n_chunks;
+        const int64_t i1 = (ch + 1) * t / n_chunks;
+        int64_t want_lo = i0, want_hi = i1, full_T = t;
+        int64_t cur_lo = std::max<int64_t>(0, want_lo - halo0);
+        int64_t cur_hi = std::min<int64_t>(full_T, want_hi + halo0);
+        const float * cur_ptr = base_x + cur_lo * c;
+        float * active_buf = nullptr;  // which of ca/cb cur_ptr points into (nullptr for base_x)
+        int64_t cur_c = c;
+
+        for (size_t i = 0; i < suffix.size(); i++) {
+            const SuffixBlock & sb = suffix[i];
+            const int64_t len = cur_hi - cur_lo;
+            // For the first block, base_x is shared across threads, so stage f32 snake in cb and write up to ca.
+            float * dst = active_buf == ca ? cb : ca;
+            float * work = active_buf ? const_cast<float *>(cur_ptr) : cb;
+            k_.snake_conv_transpose(cur_ptr, len, sb.up_snake, work, sb.up->w, sb.up->bias, sb.rate, dst);
+            cur_lo *= sb.rate;
+            cur_hi *= sb.rate;
+            want_lo *= sb.rate;
+            want_hi *= sb.rate;
+            full_T *= sb.rate;
+            cur_c = sb.up->out;
+
+            float * other = dst == ca ? cb : ca;
+            float * res_out = k_.residual_units(dst, cur_hi - cur_lo, sb.units, kResidualUnits, other);
+            // Trim to the exact halo needed by the next block (or conv_out) to eliminate unnecessary halo work.
+            const int64_t next_halo = halo_in_[prefix_blocks + i + 1];
+            const int64_t next_lo = std::max<int64_t>(0, want_lo - next_halo);
+            const int64_t next_hi = std::min<int64_t>(full_T, want_hi + next_halo);
+            cur_ptr = res_out + (next_lo - cur_lo) * cur_c;
+            active_buf = res_out;
+            cur_lo = next_lo;
+            cur_hi = next_hi;
+        }
+
+        float * out_buf = active_buf == ca ? cb : ca;
+        k_.snake_conv1d(cur_ptr, cur_hi - cur_lo, out_snake, const_cast<float *>(cur_ptr), out.w, out.bias, 1, out_buf);
+        const int64_t out_n = want_hi - want_lo;
+        float * dst_samples = samples.data() + want_lo;
+        std::memcpy(dst_samples, out_buf + (want_lo - cur_lo), (size_t) out_n * sizeof(float));
+        k_.tanh(dst_samples, out_n);
+    });
     return samples;
 }
 
