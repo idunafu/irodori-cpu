@@ -877,11 +877,35 @@ with chunking at `int8` (`406.56 → 367.80 ms` at `bf16`, `741.22 → 704.76 ms
 ASan+UBSan `kernels-check` passed; seeded `say` WAVs matched `2545155` within `1 LSB` (`104.0 dB` `f32`, `106.5 dB`
 `bf16`, `113.8 dB` `int8`).
 
+### Tap-outer L1d-resident `8×48` int8 convolutions on Ryzen 9 9950X (`ba93f2b`)
+
+- **Rejected trial — `4×48` register-resident multi-tap tile**: Keeping both `iv[4][3]` and float32 `acc[4][3]` in 24
+  ZMM registers eliminated stack spills of `acc`, but halving row reuse from 8 to 4 doubled L2 weight traffic on
+  `residual 192/384/768`, slowing `stage-profile codec` (`int8`, 192 frames) by `+6.2%` on 1t (`847.7 → 899.1 ms`) and
+  `+5.0%` on 4t (`221.2 → 232.3 ms`). Not kept.
+- **Tap-outer `8×48` (`ba93f2b`, `avx512-products.cpp`)**: Replacing `tile_int8_cols` with `tap_int8_cols<C, FirstTap>`
+  over `<= kChunk` (96) rows per tap keeps each tap's `8×48` weight panel (`9.2–36.9 KB` in the codec) hot in L1d
+  across all 12 row tiles instead of thrashing L1d across 7 taps (`64.5–258 KB`) per 8 rows, deletes the 1.5 KB stack
+  `acc` buffer (`1,920 → 448 B` frame), and hoists `ot` division, masks, bias, scales and sums outside the row loop
+  (benefiting single-tap DiT linear layers too) without reducing `8×48` weight reuse.
+
+Alternating measurements (four pairs each) against `e1c3c54` on the same AMD Ryzen 9 9950X and boot (`int8`, Q8_0,
+steal 0%). Medians excluding load:
+
+| Threads, sentences | RTFx before / after | Range (4 rounds) | Sampling (s) | Codec (s) |
+|---|---|---|---|---|
+| 4t (`0–3`), 20 | 20.665 / 21.081 (+2.0%) | `20.341–20.726` vs `21.028–21.166` | 2.19 / 2.17 (-1.1%) | 4.14 / 4.03 (-2.7%) |
+| 8t (`0–7`), 20 | 34.873 / 35.460 (+1.7%) | `34.816–34.935` vs `35.246–35.529` | 1.34 / 1.33 (-0.8%) | 2.25 / 2.20 (-2.6%) |
+| 2t (`0–1`), 3 | 10.895 / 11.067 (+1.6%) | `10.837–10.903` vs `11.034–11.104` | 0.47 / 0.46 (-1.1%) | 0.92 / 0.90 (-2.0%) |
+
+All four new rounds beat all four baseline rounds at every thread count, lifting 4t `int8` codec to `67.2%` of the
+`5,739` G ops/s VNNI peak and cumulative Zen 5 `int8` gains vs pre-fork `0a6682b` to `+29.9%` on 4t (`21.08` RTFx) and
+`+35.7%` on 8t (`35.46` RTFx). Release and Debug ASan+UBSan `kernels-check` passed, and seeded `say` WAV matched
+`e1c3c54` byte for byte (`606,764` B).
+
 ### Open questions
 
-- On Ryzen 9 9950X (Zen 5), `int8` codec regressed slightly from `0a6682b` to `2545155` (`+1.3%` on 4t, `+1.7%` on 8t)
-  whereas Xeon w5-3423 gained `-7.6%` from the `8×48` VNNI tile (`48ee881`); check whether a `6×48` or `6×32` codec
-  tile recovers Zen 5 without losing on Xeon.
+- Confirm the `7ceda5f`–`ba93f2b` codec optimizations on Intel Xeon w5-3423 (Sapphire Rapids) and Muse's VM.
 
 - On the Xeon above, the plain int8 synthesis on the no-reference “はい。” dump with Q8_0 gave −1.3 dB
   against the official waveform, below the 0 dB bound. Its DiT and codec checks passed individually. The
