@@ -12,7 +12,7 @@ namespace irodori {
  * head, at the patch's index. The input projection is scaled by 1/6, as the official encoder does.
  */
 
-SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Precision::F32) {
+SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels) {
     dim_ = (int64_t) m_.u64("irodori-tts.speaker.dim");
     heads_ = (int64_t) m_.u64("irodori-tts.speaker.num_heads");
     layers_ = (int64_t) m_.u64("irodori-tts.speaker.num_layers");
@@ -21,14 +21,23 @@ SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_
     if (!std::get<bool>(m_.values().at("irodori-tts.pad_last_patch"))) throw std::runtime_error("the speaker encoder does not pad its last patch, as v5's does");
     eps_ = (float) m_.f64("irodori-tts.norm_eps");
     theta_ = (float) m_.f64("irodori-tts.rope_theta");
-    linears_.add("speaker.in_proj.weight", "speaker.in_proj.bias");
-    for (int64_t i = 0; i < layers_; i++) {
-        const std::string b = "speaker.blk." + std::to_string(i) + ".";
-        for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"}) linears_.add(b + w);
+}
+
+const Linears & SpeakerEncoder::linears() const {
+    if (!linears_) {
+        linears_ = std::make_unique<Linears>(m_, k_, Precision::F32);
+        linears_->add("speaker.in_proj.weight", "speaker.in_proj.bias");
+        for (int64_t i = 0; i < layers_; i++) {
+            const std::string b = "speaker.blk." + std::to_string(i) + ".";
+            for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"}) linears_->add(b + w);
+        }
+        m_.release();
     }
+    return *linears_;
 }
 
 std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) const {
+    const Linears & layers = linears();
     const int64_t frames = (int64_t) latent.size() / latent_dim_;
     const int64_t patches = (frames + patch_ - 1) / patch_;
     if (patches == 0) throw std::runtime_error("the reference is shorter than one patch of the speaker encoder");
@@ -36,7 +45,7 @@ std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) con
     // A patch is its frames one after another, which the row-major latent already is; the last is padded with zeros.
     std::vector<float> whole((size_t) (patches * patch_ * latent_dim_), 0.0f);
     std::copy(latent.begin(), latent.begin() + std::min(frames, patches * patch_) * latent_dim_, whole.begin());
-    std::vector<float> x = linears_.apply("speaker.in_proj.weight", whole, patches);
+    std::vector<float> x = layers.apply("speaker.in_proj.weight", whole, patches);
     for (float & v : x) v *= 1.0f / 6.0f;
 
     auto norm = [&](std::vector<float> & a, const std::string & weight) {
@@ -67,20 +76,20 @@ std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) con
         const std::string b = "speaker.blk." + std::to_string(i) + ".";
         std::vector<float> h = x;
         norm(h, b + "attn_norm");
-        std::vector<float> q = linears_.apply(b + "attn_q", h, patches), k = linears_.apply(b + "attn_k", h, patches);
-        const std::vector<float> v = linears_.apply(b + "attn_v", h, patches);
+        std::vector<float> q = layers.apply(b + "attn_q", h, patches), k = layers.apply(b + "attn_k", h, patches);
+        const std::vector<float> v = layers.apply(b + "attn_v", h, patches);
         heads(q, b + "q_norm");
         heads(k, b + "k_norm");
         k_.attention(q.data(), patches, k.data(), v.data(), patches, heads_, head_dim, 1.0f / std::sqrt((float) head_dim), y.data());
-        const std::vector<float> g = linears_.apply(b + "attn_gate", h, patches);
+        const std::vector<float> g = layers.apply(b + "attn_gate", h, patches);
         k_.sigmoid_gate(y.data(), g.data(), (int64_t) y.size());
-        const std::vector<float> o = linears_.apply(b + "attn_o", y, patches);
+        const std::vector<float> o = layers.apply(b + "attn_o", y, patches);
         for (size_t j = 0; j < x.size(); j++) x[j] += o[j];
         h = x;
         norm(h, b + "ffn_norm");
-        std::vector<float> a = linears_.apply(b + "ffn_gate", h, patches);
-        k_.swiglu(a.data(), linears_.apply(b + "ffn_up", h, patches).data(), (int64_t) a.size());
-        const std::vector<float> d = linears_.apply(b + "ffn_down", a, patches);
+        std::vector<float> a = layers.apply(b + "ffn_gate", h, patches);
+        k_.swiglu(a.data(), layers.apply(b + "ffn_up", h, patches).data(), (int64_t) a.size());
+        const std::vector<float> d = layers.apply(b + "ffn_down", a, patches);
         for (size_t j = 0; j < x.size(); j++) x[j] += d[j];
     }
     norm(x, "speaker.norm");

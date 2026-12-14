@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "gguf.h"
@@ -19,9 +20,11 @@ public:
     int64_t dim() const { return dim_; }
 
 private:
+    const Linears & linears() const;
+
     const Gguf & m_;
     const Kernels & k_;
-    Linears linears_;
+    mutable std::unique_ptr<Linears> linears_;  // packed on first encode(), skipped for voice none / embedding voices
     int64_t dim_, heads_, layers_, patch_, latent_dim_;
     float eps_, theta_;
 };
