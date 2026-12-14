@@ -56,6 +56,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_link_libraries(peak PRIVATE Threads::Threads)
 endif()
 
+add_executable(attention-bench bench/attention.cpp)
+target_link_libraries(attention-bench PRIVATE irodori)
+
+add_executable(stage-profile bench/stage-profile.cpp)
+target_link_libraries(stage-profile PRIVATE irodori)
+
 # What `update` checks a release with, and its tests.
 add_library(irodori-release STATIC tools/release.cpp tools/signature.cpp tools/p256.cpp tools/sha256.cpp tools/sha512.cpp tools/process.cpp)
 target_include_directories(irodori-release PUBLIC tools)
