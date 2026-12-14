@@ -193,14 +193,13 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
             }
         }
     };
-    auto modulate = [&](const std::vector<float> & x, const std::vector<float> & shift, const std::vector<float> & scl) {
-        std::vector<float> h = x;
+    auto modulate = [&](const std::vector<float> & x, const std::vector<float> & shift, const std::vector<float> & scl, std::vector<float> & h) {
+        h = x;
         rows([&](int64_t r) {
             float * hr = &h[(size_t) (r * dim_)];
             rms_norm(hr, 1, dim_, eps_);
             for (int64_t i = 0; i < dim_; i++) hr[i] = hr[i] * (scl[(size_t) i] + 1.0f) + shift[(size_t) i];
         });
-        return h;
     };
     auto add_gated = [&](std::vector<float> & x, const std::vector<float> & d, const std::vector<float> & gate) {
         rows([&](int64_t r) {
@@ -223,13 +222,19 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
     std::vector<float> x0 = linears_.apply("dit.in_proj.weight", x_in, s), x((size_t) (rows_all * dim_));
     for (int64_t b = 0; b < nb; b++) std::copy(x0.begin(), x0.end(), x.begin() + b * s * dim_);
     std::vector<float> keys, values, y((size_t) (rows_all * dim_));
+    // Each layer writes the same shapes. After attention, k can hold the gate and q either residual update.
+    std::vector<float> h, q, k, v, a, u;
+    auto apply = [&](const std::string & name, const std::vector<float> & in, std::vector<float> & out) {
+        linears_.apply_into(name, in, rows_all, out);
+    };
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
         const Modulation & m = mods[(size_t) i];
         const Prepared::Block & pb = p.blocks[(size_t) i];
-        std::vector<float> h = modulate(x, m.attn_shift, m.attn_scale);
-        std::vector<float> q = linears_.apply(b + "attn_q", h, rows_all), k = linears_.apply(b + "attn_k", h, rows_all);
-        const std::vector<float> v = linears_.apply(b + "attn_v", h, rows_all);
+        modulate(x, m.attn_shift, m.attn_scale, h);
+        apply(b + "attn_q", h, q);
+        apply(b + "attn_k", h, k);
+        apply(b + "attn_v", h, v);
         const float * q_norm = m_.tensor(b + "q_norm").f32(), * k_norm = m_.tensor(b + "k_norm").f32();
         rows([&](int64_t r) {
             heads_of(&q[(size_t) (r * dim_)], r % s, q_norm);
@@ -254,15 +259,17 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
             k_.attention(&q[(size_t) (br * s * dim_)], s, keys.data(), values.data(), (int64_t) keys.size() / dim_, heads_, head_dim,
                          attention_scale, &y[(size_t) (br * s * dim_)]);
         }
-        const std::vector<float> g = linears_.apply(b + "attn_gate", h, rows_all);
-        k_.sigmoid_gate(y.data(), g.data(), (int64_t) y.size());
-        add_gated(x, linears_.apply(b + "attn_o", y, rows_all), m.attn_gate);
+        apply(b + "attn_gate", h, k);
+        k_.sigmoid_gate(y.data(), k.data(), (int64_t) y.size());
+        apply(b + "attn_o", y, q);
+        add_gated(x, q, m.attn_gate);
 
-        h = modulate(x, m.ffn_shift, m.ffn_scale);
-        std::vector<float> a = linears_.apply(b + "ffn_gate", h, rows_all);
-        const std::vector<float> u = linears_.apply(b + "ffn_up", h, rows_all);
+        modulate(x, m.ffn_shift, m.ffn_scale, h);
+        apply(b + "ffn_gate", h, a);
+        apply(b + "ffn_up", h, u);
         k_.swiglu(a.data(), u.data(), (int64_t) a.size());
-        add_gated(x, linears_.apply(b + "ffn_down", a, rows_all), m.ffn_gate);
+        apply(b + "ffn_down", a, q);
+        add_gated(x, q, m.ffn_gate);
         if (block) block((int) i, x);
     }
     const float * out_norm = m_.tensor("dit.out_norm").f32();
