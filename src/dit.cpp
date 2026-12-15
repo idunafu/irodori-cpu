@@ -64,6 +64,8 @@ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), 
         for (const char * w : {"attn_k_caption", "attn_v_caption", "attn_k_style", "attn_v_style"}) {
             if (m_.has_tensor(b + w)) linears_.add(b + w);
         }
+        linears_.add_norm(b + "q_norm");
+        linears_.add_norm(b + "k_norm");
         for (const char * ada : {"attn_ada", "ffn_ada"}) {
             for (const char * part : {"shift", "scale", "gate"}) {
                 const std::string p = b + ada + "." + part;
@@ -72,7 +74,7 @@ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), 
             }
         }
     }
-    m_.release({"dit."});
+    linears_.add_norm("dit.out_norm");
 }
 
 std::vector<float> Dit::condition(float t, float delta) const {
@@ -140,7 +142,7 @@ Dit::Prepared Dit::prepare(const Conditions & c) const {
     const int64_t head_dim = dim_ / heads_;
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "dit.blk." + std::to_string(i) + ".";
-        const float * k_norm = m_.tensor(b + "k_norm").f32();
+        const float * k_norm = linears_.norm(b + "k_norm").data();
         Prepared::Block block;
         for (int s = 0; s < Prepared::Sections; s++) {
             const int64_t n = tokens[s];
@@ -213,7 +215,7 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         const RmsModulate attn_mod{eps_, m.attn_shift.data(), m.attn_scale.data()};
         linears_.apply_group(x, rows_all, {{b + "attn_q", &q}, {b + "attn_k", &k}, {b + "attn_v", &v}, {b + "attn_gate", &g}},
                              &attn_mod, &h);
-        const float * q_norm = m_.tensor(b + "q_norm").f32(), * k_norm = m_.tensor(b + "k_norm").f32();
+        const float * q_norm = linears_.norm(b + "q_norm").data(), * k_norm = linears_.norm(b + "k_norm").data();
         k_.qk_norm_rope(q.data(), k.data(), rows_all, s, heads_, half, head_dim, eps_, q_norm, k_norm, rope_.data());
         const bool scaling = i < scale.layers && scale.factor != 1;
         for (int64_t br = 0; br < nb; br++) {
@@ -242,7 +244,7 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
         k_.add_gated(x.data(), q.data(), m.ffn_gate.data(), rows_all, dim_);
         if (block) block((int) i, x);
     }
-    const float * out_norm = m_.tensor("dit.out_norm").f32();
+    const float * out_norm = linears_.norm("dit.out_norm").data();
     rows([&](int64_t r) {
         float * xr = &x[(size_t) (r * dim_)];
         rms_norm(xr, 1, dim_, eps_);

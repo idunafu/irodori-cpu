@@ -74,13 +74,17 @@ Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), lin
     if (!brackets_.empty()) linears_.add("duration.unit_proj.weight", "duration.unit_proj.bias");
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "duration.blk." + std::to_string(i) + ".";
+        linears_.add_norm(b + "norm");
         linears_.add(b + "mod.weight", b + "mod.bias");
         for (const char * w : {"caption_mod.weight", "style_mod.weight"}) {
             if (m_.has_tensor(b + w)) linears_.add(b + w);
         }
         for (const char * w : {"ffn_gate", "ffn_up", "ffn_down"}) linears_.add(b + w);
     }
-    m_.release({"duration."});
+    linears_.add_norm("duration.out_norm");
+    if (!opens_.empty()) linears_.add_norm("duration.scope_norm");
+    if (!brackets_.empty()) linears_.add_norm("duration.unit_norm");
+    null_speaker_ = to_f32(m_.tensor("duration.null_speaker"));
 }
 
 TokenLayout Duration::layout(const std::vector<int32_t> & ids) const {
@@ -148,8 +152,7 @@ std::vector<float> Duration::token_frames(const std::vector<int32_t> & ids, cons
                                           const std::vector<float> & caption, const std::vector<float> & style) const {
     const int64_t tokens = (int64_t) ids.size();
     // The learned null speaker without a reference.
-    const int64_t speaker_dim = m_.tensor("duration.null_speaker").elements();
-    std::vector<float> speaker = summary ? std::vector<float>(summary, summary + speaker_dim) : to_f32(m_.tensor("duration.null_speaker"));
+    std::vector<float> speaker = summary ? std::vector<float>(summary, summary + null_speaker_.size()) : null_speaker_;
     for (float & v : speaker) v = silu(v);
     // The runtime's masked means over the captions' tokens, every one of which is real here.
     auto mean = [](const std::vector<float> & x, int64_t width) {
@@ -170,7 +173,7 @@ std::vector<float> Duration::token_frames(const std::vector<int32_t> & ids, cons
     const int64_t dim = linears_.out("duration.in_proj.weight");
     auto rms = [&](const std::vector<float> & x, int64_t rows, const std::string & weight) {
         std::vector<float> y = x;
-        const float * w = m_.tensor(weight).f32();
+        const float * w = linears_.norm(weight).data();
         rms_norm(y.data(), rows, dim, eps_);
         for (int64_t r = 0; r < rows; r++) {
             for (int64_t c = 0; c < dim; c++) y[(size_t) (r * dim + c)] *= w[c];

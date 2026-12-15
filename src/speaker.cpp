@@ -24,9 +24,13 @@ SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_
     linears_.add("speaker.in_proj.weight", "speaker.in_proj.bias");
     for (int64_t i = 0; i < layers_; i++) {
         const std::string b = "speaker.blk." + std::to_string(i) + ".";
+        linears_.add_norm(b + "attn_norm");
+        linears_.add_norm(b + "q_norm");
+        linears_.add_norm(b + "k_norm");
+        linears_.add_norm(b + "ffn_norm");
         for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"}) linears_.add(b + w);
     }
-    m_.release({"speaker."});
+    linears_.add_norm("speaker.norm");
 }
 
 std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) const {
@@ -41,14 +45,14 @@ std::vector<float> SpeakerEncoder::encode(const std::vector<float> & latent) con
     for (float & v : x) v *= 1.0f / 6.0f;
 
     auto norm = [&](std::vector<float> & a, const std::string & weight) {
-        const float * w = m_.tensor(weight).f32();
+        const float * w = linears_.norm(weight).data();
         rms_norm(a.data(), patches, dim_, eps_);
         for (int64_t r = 0; r < patches; r++) {
             for (int64_t c = 0; c < dim_; c++) a[(size_t) (r * dim_ + c)] *= w[c];
         }
     };
     auto heads = [&](std::vector<float> & a, const std::string & weight) {
-        const float * w = m_.tensor(weight).f32();
+        const float * w = linears_.norm(weight).data();
         rms_norm(a.data(), patches * heads_, head_dim, eps_);
         for (int64_t r = 0; r < patches; r++) {
             for (int64_t c = 0; c < dim_; c++) a[(size_t) (r * dim_ + c)] *= w[c];

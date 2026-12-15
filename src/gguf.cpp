@@ -1,6 +1,5 @@
 #include "gguf.h"
 
-#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -12,6 +11,11 @@
 namespace irodori {
 
 namespace {
+
+uintptr_t page_size() {
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    return page;
+}
 
 enum : uint32_t {
     kU8 = 0, kI8, kU16, kI16, kU32, kI32, kF32, kBool, kString, kArray, kU64, kI64, kF64,
@@ -194,37 +198,21 @@ Gguf::~Gguf() {
     if (map_) munmap(map_, size_);
 }
 
-void Gguf::release(std::initializer_list<const char *> prefixes) const {
+void Gguf::release(const Tensor & t) const {
     // The pages of a private read-only file mapping are dropped and read from the file again on the next access. Kept,
     // they raised the worker's peak resident memory to 4.33 GiB with a model file of 1.92 GB (development machine,
-    // 2026-12-10), against Muse's 5.5 GiB in all. Each component releases its own once packed, so that the file's
-    // pages and every packed copy are not resident at once; the norms, biases and alphas under 64 KiB, which every
-    // request reads, stay.
-    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
-    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
-    for (const auto & [name, t] : tensors_) {
-        if (t.bytes < 64 * 1024) continue;
-        for (const char * p : prefixes) {
-            if (name.rfind(p, 0) != 0) continue;
-            ranges.emplace_back((uintptr_t) t.data, (uintptr_t) t.data + t.bytes);
-            break;
-        }
-    }
-    std::sort(ranges.begin(), ranges.end());
-    for (size_t i = 0; i < ranges.size();) {
-        uintptr_t begin = ranges[i].first, end = ranges[i].second;
-        for (i++; i < ranges.size() && ranges[i].first <= end; i++) end = std::max(end, ranges[i].second);
-        // Only whole pages, so that a small tensor sharing a page with a large one keeps it.
-        begin = (begin + page - 1) & ~(page - 1);
-        end &= ~(page - 1);
-        if (end > begin && madvise((void *) begin, end - begin, MADV_DONTNEED) != 0) {
-            throw std::runtime_error("cannot release the pages of " + path_);
-        }
+    // 2026-12-10), against Muse's 5.5 GiB in all. Dropping each tensor once packed avoids holding both a component's
+    // file pages and its packed copy at once; only whole interior pages are dropped so adjacent tensors stay mapped.
+    const uintptr_t page = page_size();
+    const uintptr_t begin = ((uintptr_t) t.data + page - 1) & ~(page - 1);
+    const uintptr_t end = ((uintptr_t) t.data + t.bytes) & ~(page - 1);
+    if (end > begin && madvise((void *) begin, end - begin, MADV_DONTNEED) != 0) {
+        throw std::runtime_error("cannot release the pages of " + t.name);
     }
 }
 
 void Gguf::prefetch(const void * data, size_t bytes) const {
-    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t page = page_size();
     const uintptr_t begin = (uintptr_t) data & ~(page - 1);
     const uintptr_t end = ((uintptr_t) data + bytes + page - 1) & ~(page - 1);
     if (madvise((void *) begin, end - begin, MADV_WILLNEED) != 0) throw std::runtime_error("cannot read ahead in " + path_);
@@ -234,7 +222,7 @@ void Gguf::read_rows_only(const Tensor & t) const {
     // A fault otherwise reads around its page: on Muse's btrfs, whose readahead is 4 MiB, a request's text stage read
     // 115 MB for the embedding rows of one sentence, 816 bytes each, and took 2.17 s at the disk's 55 MB/s
     // (2026-12-14).
-    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t page = page_size();
     const uintptr_t begin = (uintptr_t) t.data & ~(page - 1);
     const uintptr_t end = ((uintptr_t) t.data + t.bytes + page - 1) & ~(page - 1);
     if (madvise((void *) begin, end - begin, MADV_RANDOM) != 0) throw std::runtime_error("cannot advise the pages of " + t.name);

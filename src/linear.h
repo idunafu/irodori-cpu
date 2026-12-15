@@ -18,6 +18,10 @@ public:
     /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
     void add(const std::string & weight, const std::string & bias = "");
 
+    /** Copies an F32 norm vector out of the file while packing adjacent layers so later requests never re-fault it. */
+    void add_norm(const std::string & name);
+    const std::vector<float> & norm(const std::string & name) const { return norms_.at(name); }
+
     /** y[rows, out] = x[rows, in] W^T + bias, for the layer added by its weight's name. */
     std::vector<float> apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const;
 
@@ -43,6 +47,7 @@ private:
     const Kernels & k_;
     Precision precision_;
     std::map<std::string, Layer> layers_;
+    std::map<std::string, std::vector<float>> norms_;
 };
 
 std::vector<float> to_f32(const Tensor & t);

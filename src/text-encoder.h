@@ -49,8 +49,8 @@ private:
     /** Adds the layers of the backbone of `c` and of the projectors on it. */
     void add(Linears & linears, Condition c) const;
     const Linears & linears(Condition c) const;
-    void layer_norm(std::vector<float> & x, int64_t rows, const std::string & weight) const;
-    void rms_scaled(std::vector<float> & x, int64_t rows, const std::string & weight) const;
+    void layer_norm(std::vector<float> & x, int64_t rows, const std::vector<float> & w) const;
+    void rms_scaled(std::vector<float> & x, int64_t rows, const std::vector<float> & w) const;
 
     const Gguf & m_;
     const Kernels & k_;

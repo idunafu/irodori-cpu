@@ -33,12 +33,17 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
     add_conv("codec.dec.conv_in");
     for (size_t b = 0; b < rates_.size(); b++) {
         const std::string blk = "codec.dec.blk." + std::to_string(b);
+        add_snake(blk + ".snake");
         add_conv(blk + ".up");
         for (int j = 0; j < kResidualUnits; j++) {
-            add_conv(blk + ".res." + std::to_string(j) + ".conv1");
-            add_conv(blk + ".res." + std::to_string(j) + ".conv2");
+            const std::string res = blk + ".res." + std::to_string(j);
+            add_snake(res + ".snake1");
+            add_conv(res + ".conv1");
+            add_snake(res + ".snake2");
+            add_conv(res + ".conv2");
         }
     }
+    add_snake("codec.dec.out_snake");
     add_conv("codec.dec.conv_out");
 
     // From the last layer to the first, the samples beyond a frame's own that a layer's output depends on: a convolution
@@ -69,7 +74,13 @@ Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernel
             break;
         }
     }
-    m_.release({"codec.dec."});
+}
+
+void Codec::add_snake(const std::string & name) {
+    const Tensor & alpha = m_.tensor(name + ".alpha");
+    const Tensor & inv = m_.tensor(name + ".inv_alpha");
+    const float * a = alpha.f32(), * ia = inv.f32();
+    snakes_.emplace(name, SnakeParams{{a, a + alpha.elements()}, {ia, ia + inv.elements()}});
 }
 
 void Codec::add_conv(const std::string & name) {
@@ -79,8 +90,11 @@ void Codec::add_conv(const std::string & name) {
     c.in = w.ne[0];
     c.out = w.ne[1];
     c.k = w.ne[2];
-    c.bias = m_.tensor(name + ".bias").f32();
+    const Tensor & bias = m_.tensor(name + ".bias");
+    const float * b = bias.f32();
+    c.bias.assign(b, b + bias.elements());
     k_.pack({w.type, w.data, c.in, c.out, c.k}, format_for(k_.precision, w.type, name + ".weight"), c.w);
+    if (c.w.values != w.data) m_.release(w);
 }
 
 const Codec::Conv & Codec::conv(const std::string & name) const {
@@ -90,7 +104,8 @@ const Codec::Conv & Codec::conv(const std::string & name) const {
 }
 
 Snake Codec::snake(const std::string & name) const {
-    return {m_.tensor(name + ".alpha").f32(), m_.tensor(name + ".inv_alpha").f32()};
+    const SnakeParams & s = snakes_.at(name);
+    return {s.alpha.data(), s.inv_alpha.data()};
 }
 
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {
@@ -118,12 +133,12 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
     float * a = buffers_[1].get();
     auto run = [&](const Conv & c, const float * in, float * y) {
         count_macs((double) t * c.in * c.out * c.k);
-        k_.conv1d(in, t, c.w, c.bias, 1, y);
+        k_.conv1d(in, t, c.w, c.bias.data(), 1, y);
     };
     // The snake of `in`, then the convolution; work takes the snake where the products multiply float32.
     auto snake_run = [&](const Snake & s, const Conv & c, const float * in, float * work, float * y) {
         count_macs((double) t * c.in * c.out * c.k);
-        k_.snake_conv1d(in, t, s, work, c.w, c.bias, 1, y);
+        k_.snake_conv1d(in, t, s, work, c.w, c.bias.data(), 1, y);
     };
     auto report = [&](const char * name, const float * y, int64_t c) {
         if (stage) stage(name, y, t, c);
@@ -140,7 +155,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
         const Conv & up = conv(blk + ".up");
         if (up.in != c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
         count_macs((double) t * rates_[b] * 2 * c * up.out);
-        k_.snake_conv_transpose(x, t, snake(blk + ".snake"), x, up.w, up.bias, rates_[b], a);
+        k_.snake_conv_transpose(x, t, snake(blk + ".snake"), x, up.w, up.bias.data(), rates_[b], a);
         std::swap(x, a);
         t *= rates_[b];
         c = up.out;
@@ -149,7 +164,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
             const std::string res = blk + ".res." + std::to_string(j);
             const Conv & conv1 = conv(res + ".conv1"), & conv2 = conv(res + ".conv2");
             count_macs((double) t * (conv1.in * conv1.out * conv1.k + conv2.in * conv2.out * conv2.k));
-            units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias, dilation, snake(res + ".snake2"), &conv2.w, conv2.bias};
+            units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias.data(), dilation, snake(res + ".snake2"), &conv2.w, conv2.bias.data()};
         }
         if (k_.residual_units(x, t, units, kResidualUnits, a) == a) std::swap(x, a);
         report(("codec_block" + std::to_string(b)).c_str(), x, c);
@@ -185,7 +200,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
             const std::string res = blk + ".res." + std::to_string(j);
             const Conv & conv1 = conv(res + ".conv1"), & conv2 = conv(res + ".conv2");
             count_macs((double) suffix_t * (conv1.in * conv1.out * conv1.k + conv2.in * conv2.out * conv2.k));
-            sb.units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias, dilation, snake(res + ".snake2"), &conv2.w, conv2.bias};
+            sb.units[j] = {snake(res + ".snake1"), &conv1.w, conv1.bias.data(), dilation, snake(res + ".snake2"), &conv2.w, conv2.bias.data()};
         }
         suffix.push_back(sb);
     }
@@ -241,7 +256,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
             // For the first block, base_x is shared across threads, so stage f32 snake in cb and write up to ca.
             float * dst = active_buf == ca ? cb : ca;
             float * work = active_buf ? const_cast<float *>(cur_ptr) : cb;
-            k_.snake_conv_transpose(cur_ptr, len, sb.up_snake, work, sb.up->w, sb.up->bias, sb.rate, dst);
+            k_.snake_conv_transpose(cur_ptr, len, sb.up_snake, work, sb.up->w, sb.up->bias.data(), sb.rate, dst);
             cur_lo *= sb.rate;
             cur_hi *= sb.rate;
             want_lo *= sb.rate;
@@ -262,7 +277,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
         }
 
         float * out_buf = active_buf == ca ? cb : ca;
-        k_.snake_conv1d(cur_ptr, cur_hi - cur_lo, out_snake, const_cast<float *>(cur_ptr), out.w, out.bias, 1, out_buf);
+        k_.snake_conv1d(cur_ptr, cur_hi - cur_lo, out_snake, const_cast<float *>(cur_ptr), out.w, out.bias.data(), 1, out_buf);
         const int64_t out_n = want_hi - want_lo;
         float * dst_samples = samples.data() + want_lo;
         std::memcpy(dst_samples, out_buf + (want_lo - cur_lo), (size_t) out_n * sizeof(float));

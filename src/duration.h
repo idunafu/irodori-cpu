@@ -75,6 +75,7 @@ public:
 private:
     const Gguf & m_;
     Linears linears_;
+    std::vector<float> null_speaker_;
     std::vector<int32_t> opens_, closes_;
     std::vector<uint8_t> brackets_;  // each token's bracket code; empty without spans
     int64_t layers_;

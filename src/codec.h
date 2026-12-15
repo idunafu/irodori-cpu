@@ -32,11 +32,15 @@ public:
 private:
     struct Conv {
         Packed w;
-        const float * bias;
+        std::vector<float> bias;
         int64_t in, out, k;
+    };
+    struct SnakeParams {
+        std::vector<float> alpha, inv_alpha;
     };
 
     void add_conv(const std::string & name);
+    void add_snake(const std::string & name);
     const Conv & conv(const std::string & name) const;
     Snake snake(const std::string & name) const;
 
@@ -47,6 +51,7 @@ private:
     size_t split_block_ = 0;
     std::vector<int64_t> halo_in_;  // halo needed in input frames of each block (and conv_out at rates_.size())
     std::map<std::string, Conv> convs_;
+    std::map<std::string, SnakeParams> snakes_;
     mutable std::unique_ptr<float[]> buffers_[2];  // decode's, [kept_] each
     mutable int64_t kept_ = 0;
 };

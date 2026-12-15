@@ -27,9 +27,16 @@ void Linears::add(const std::string & weight, const std::string & bias) {
     Layer & l = layers_[weight];
     l.in = w.ne[0];
     l.out = w.ne[1];
-    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, weight), l.w);
     l.bias = bias.empty() ? std::vector<float>((size_t) l.out, 0.0f) : to_f32(m_.tensor(bias));
     if ((int64_t) l.bias.size() != l.out) throw std::runtime_error(bias + " does not fit " + weight);
+    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, weight), l.w);
+    if (l.w.values != w.data) m_.release(w);
+}
+
+void Linears::add_norm(const std::string & name) {
+    const Tensor & t = m_.tensor(name);
+    const float * p = t.f32();
+    norms_.emplace(name, std::vector<float>(p, p + t.elements()));
 }
 
 const Linears::Layer & Linears::get(const std::string & weight) const {
