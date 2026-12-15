@@ -23,8 +23,11 @@ using sse41::rms_scale;
 using sse41::store_ps_tail;
 
 // e^x to within a few ulp: 2^n times e^r for r = x - n ln 2 in two parts, by the polynomial of Cephes's expf.
+// Inputs below -87.3 flush to +0.0f so subsequent non-FMA mulps in attention cannot produce subnormals.
 __m128 exp_ps(__m128 x) {
-    x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(-87.3f)), _mm_set1_ps(88.0f));
+    const __m128 lo = _mm_set1_ps(-87.3f);
+    const __m128 alive = _mm_cmpge_ps(x, lo);
+    x = _mm_min_ps(_mm_max_ps(x, lo), _mm_set1_ps(88.0f));
     const __m128 n = _mm_round_ps(_mm_mul_ps(x, _mm_set1_ps(1.44269504088896341f)),
                                   _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     __m128 r = _mm_sub_ps(x, _mm_mul_ps(n, _mm_set1_ps(0.693359375f)));
@@ -37,7 +40,7 @@ __m128 exp_ps(__m128 x) {
     p = _mm_add_ps(_mm_mul_ps(p, _mm_mul_ps(r, r)), _mm_add_ps(r, _mm_set1_ps(1.0f)));
     const __m128i ni = _mm_cvtps_epi32(n);
     const __m128 pow2n = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23));
-    return _mm_mul_ps(p, pow2n);
+    return _mm_and_ps(_mm_mul_ps(p, pow2n), alive);
 }
 
 __m128 sigmoid_ps(__m128 x) {
@@ -304,7 +307,8 @@ void score_and_weigh(const float * q, int64_t r0, int64_t nr, int64_t width, int
         }
         float total = hsum_ps(_mm_add_ps(sum0, sum1));
         for (; j < n_kv; j++) {
-            const float e = std::exp(sr[j] - m_scalar);
+            const float diff = sr[j] - m_scalar;
+            const float e = diff >= -87.3f ? std::exp(diff) : 0.0f;
             sr[j] = e;
             total += e;
         }
