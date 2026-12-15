@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/nyosegawa/irodori-cpu/main/install.
 
 新しい版が出たら `irodori-cpu update` で更新します。リリースには署名が付いていて、`update` は署名を確かめてから入れ替えます。署名が合わなければ、何も変えずに止まります。install.sh も、ssh-keygen があれば同じ署名を確かめます。鍵の指紋は `SHA256:mfIC586dgdUuOLNQMfOnF/NOy8XO02q46goF0rZiaec` と `SHA256:PrBMLwe/C4OGxpxhO4sX1BF+S9xDHpIAVZ/Al79tFgI` です。0.1.3 以前を使っている場合は、一度 `update` すると、その次の更新から署名が確かめられるようになります。
 
-AVX-512 のない CPU でも動きますが、数倍遅くなります。ソースからビルドするには、CMake と C++17 のコンパイラを用意して `cmake -B build && cmake --build build -j` を実行します。
+AVX-512 のない CPU でも、SSE4.1 に対応していればそのカーネルで動きます。どちらもない場合は汎用のカーネルになり、大きく遅くなります。ソースからビルドするには、CMake と C++17 のコンパイラを用意して `cmake -B build && cmake --build build -j` を実行します。
 
 ## クイックスタート
 
@@ -130,7 +130,7 @@ GCP の c4d-highcpu-4(AMD EPYC 9B45、4 vCPU)で20文(約150秒分)を読ませ�
 | CER(qwen3-asr-1.7b で聞き取り)、MF / v5-Small | 1.66% / 1.00% | 1.66% / 1.00% | 1.33% / 1.00% |
 | ピークメモリ、MF | 2.0 GiB | 2.0 GiB | 1.4 GiB |
 
-同じ CPU で speech.cpp の worker を動かすと、v5-Small-MF は0.374、v5-Small の40ステップは0.094でした。公式の実装との照合の結果は [docs/accuracy.md](docs/accuracy.md) にあります。
+同じ CPU で speech.cpp の worker を動かすと、v5-Small-MF は0.374、v5-Small の40ステップは0.094でした。`bf16` には AVX512_BF16 が必要です。`int8` は AVX512_VNNI または SSE4.1 で動きます。公式の実装との照合の結果は [docs/accuracy.md](docs/accuracy.md) にあります。
 
 ## ドキュメント
 

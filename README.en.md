@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/nyosegawa/irodori-cpu/main/install.
 
 When a new release is out, `irodori-cpu update` installs it. Releases are signed, and `update` checks the signature before it replaces anything; when it does not hold, it stops and changes nothing. install.sh checks the same signature when the system has ssh-keygen. The keys' fingerprints are `SHA256:mfIC586dgdUuOLNQMfOnF/NOy8XO02q46goF0rZiaec` and `SHA256:PrBMLwe/C4OGxpxhO4sX1BF+S9xDHpIAVZ/Al79tFgI`. From 0.1.3 or earlier, run `update` once; the updates after it check the signature.
 
-It runs on a CPU without AVX-512 too, several times slower. To build from source, run `cmake -B build && cmake --build build -j` with CMake and a C++17 compiler.
+On a CPU without AVX-512, it runs on the SSE4.1 kernels when available; without either, it falls back to the plain kernels, far slower. To build from source, run `cmake -B build && cmake --build build -j` with CMake and a C++17 compiler.
 
 ## Quick start
 
@@ -130,7 +130,7 @@ Measured on a GCP c4d-highcpu-4 (AMD EPYC 9B45, 4 vCPU) with 20 sentences, about
 | CER heard by qwen3-asr-1.7b, MF / v5-Small | 1.66% / 1.00% | 1.66% / 1.00% | 1.33% / 1.00% |
 | Peak memory, MF | 2.0 GiB | 2.0 GiB | 1.4 GiB |
 
-speech.cpp's worker on the same CPU made 0.374 with v5-Small-MF and 0.094 with v5-Small at 40 steps. [docs/accuracy.md](docs/accuracy.md) has the checks against the official implementation (in Japanese).
+speech.cpp's worker on the same CPU made 0.374 with v5-Small-MF and 0.094 with v5-Small at 40 steps. `bf16` needs AVX512_BF16; `int8` runs on AVX512_VNNI or SSE4.1. [docs/accuracy.md](docs/accuracy.md) has the checks against the official implementation (in Japanese).
 
 ## Documentation
 

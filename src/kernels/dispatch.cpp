@@ -8,6 +8,21 @@ namespace irodori {
 
 #if defined(__x86_64__)
 const Kernels & avx512_kernels();
+const Kernels & sse41_kernels();
+
+namespace {
+
+bool cpu_has_avx512() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
+}
+
+bool cpu_has_sse41() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("sse4.1");
+}
+
+}  // namespace
 #endif
 
 const char * precision_name(Precision p) {
@@ -52,8 +67,14 @@ Kernels select_kernels(Precision p, const char ** why) {
                         : p == Precision::BF16 ? "the CPU has AVX-512F, BW, VL and BF16"
                                                : "the CPU has AVX-512F, BW, VL and VNNI";
         k = avx512_kernels();
+    } else if (cpu_has_sse41()) {
+        if (p == Precision::BF16) {
+            throw std::runtime_error("--precision bf16 runs on AVX512_BF16, which this CPU lacks; run f32 or int8");
+        }
+        if (why) *why = "the CPU has SSE4.1";
+        k = sse41_kernels();
     } else if (why) {
-        *why = "the CPU lacks AVX-512F, BW or VL, so the plain kernels run, far slower";
+        *why = "the CPU lacks AVX-512 and SSE4.1, so the plain kernels run, far slower";
     }
 #else
     if (why) *why = "no kernels for this ISA yet, so the plain kernels run, far slower";
@@ -62,16 +83,44 @@ Kernels select_kernels(Precision p, const char ** why) {
     return k;
 }
 
-Kernels kernels_from_env(const char ** why) {
-    const char * forced = std::getenv("IRODORI_KERNELS");
-    const char * precision = std::getenv("IRODORI_PRECISION");
-    const Precision p = precision ? parse_precision(precision) : Precision::F32;
-    if (forced && std::string(forced) == "plain") {
+Kernels select_kernels_by_name(const std::string & name, Precision p, const char ** why) {
+    if (name == "plain") {
         if (why) *why = "IRODORI_KERNELS=plain";
         Kernels k = plain_kernels();
         k.precision = p;
         return k;
     }
+#if defined(__x86_64__)
+    if (name == "sse41") {
+        if (!cpu_has_sse41()) throw std::runtime_error("IRODORI_KERNELS=sse41 requires SSE4.1");
+        if (p == Precision::BF16) throw std::runtime_error("--precision bf16 is not supported by the SSE4.1 kernels; run f32 or int8");
+        if (why) *why = "IRODORI_KERNELS=sse41";
+        Kernels k = sse41_kernels();
+        k.precision = p;
+        return k;
+    }
+    if (name == "avx512") {
+        if (!cpu_has_avx512()) throw std::runtime_error("IRODORI_KERNELS=avx512 requires AVX-512F, BW and VL");
+        if (p == Precision::BF16 && !__builtin_cpu_supports("avx512bf16")) {
+            throw std::runtime_error("--precision bf16 runs on AVX512_BF16, which this CPU lacks; run f32 or int8");
+        }
+        if (p == Precision::Int8 && !__builtin_cpu_supports("avx512vnni")) {
+            throw std::runtime_error("--precision int8 runs on AVX512_VNNI, which this CPU lacks; run f32 or bf16");
+        }
+        if (why) *why = "IRODORI_KERNELS=avx512";
+        Kernels k = avx512_kernels();
+        k.precision = p;
+        return k;
+    }
+#endif
+    throw std::runtime_error("unknown kernel set " + name);
+}
+
+Kernels kernels_from_env(const char ** why) {
+    const char * forced = std::getenv("IRODORI_KERNELS");
+    const char * precision = std::getenv("IRODORI_PRECISION");
+    const Precision p = precision ? parse_precision(precision) : Precision::F32;
+    if (forced && forced[0] != '\0') return select_kernels_by_name(forced, p, why);
     return select_kernels(p, why);
 }
 

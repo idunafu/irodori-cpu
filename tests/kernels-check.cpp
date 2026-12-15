@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 #include <utility>
@@ -162,17 +163,15 @@ bool check_attention(const Kernels & fast, const Kernels & plain) {
     return ok;
 }
 
-}  // namespace
-
-int main() {
+bool check_backend(const std::string & backend, std::mt19937 & g) {
     const char * why = nullptr;
     bool ok = true;
-    std::mt19937 g(7);
     std::normal_distribution<float> unit(0.0f, 1.0f);
+    std::printf("=== %s ===\n", backend.empty() ? "default" : backend.c_str());
     for (Precision p : {Precision::F32, Precision::BF16, Precision::Int8}) {
         Kernels fast;
         try {
-            fast = select_kernels(p, &why);
+            fast = backend.empty() ? select_kernels(p, &why) : select_kernels_by_name(backend, p, &why);
         } catch (const std::exception & e) {
             std::printf("%s: %s\n", precision_name(p), e.what());
             continue;
@@ -234,8 +233,9 @@ int main() {
                 }
                 const double d = snr(ya, yb);
                 // The summation order alone leaves float32 sums of a thousand products about 120 dB apart; int8's blocks
-                // add in the same order in both, but a transposed convolution's taps do not.
-                const double bound = f == Format::Int8 && !s.stride ? INFINITY : 100;
+                // add in the same order in both, except transposed convolutions and non-FMA SSE4.1 (separate mul + add vs fma, ~145 dB).
+                const bool has_fma = std::string(fast.name) != "sse41";
+                const double bound = f == Format::Int8 && !s.stride ? (has_fma ? INFINITY : 130) : 100;
                 const bool pass = d >= bound;
                 ok = ok && pass;
                 std::printf("%-5s from %-4s %-14s %s SNR %s\n", precision_name(p), type == DType::F32 ? "F32" : type == DType::F16 ? "F16" : "Q8_0", s.name,
@@ -330,6 +330,32 @@ int main() {
                                 same ? "ok     equal to their parts" : "FAILED not equal to their parts");
                 }
             }
+        }
+    }
+    return ok;
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937 g(7);
+    bool ok = true;
+    const char * forced = std::getenv("IRODORI_KERNELS");
+    if (forced && forced[0] != '\0') {
+        ok = check_backend(forced, g);
+    } else {
+        std::vector<std::string> backends;
+        for (const char * name : {"avx512", "sse41"}) {
+            try {
+                (void) select_kernels_by_name(name, Precision::F32);
+                backends.emplace_back(name);
+            } catch (const std::exception &) {
+            }
+        }
+        if (backends.empty()) {
+            ok = check_backend("", g);
+        } else {
+            for (const std::string & b : backends) ok = check_backend(b, g) && ok;
         }
     }
     std::printf(ok ? "ok\n" : "FAILED\n");

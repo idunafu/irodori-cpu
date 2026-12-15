@@ -44,6 +44,7 @@ Muse. Earlier versions of the model are not read.
   format and the grouped linear layers, `src/kernels/avx512-codec.cpp` the codec's fused residual units and its
   single-channel conv_out, `src/kernels/avx512-products.h` what the two share, `src/kernels/avx512-pack.cpp` the
   packing of their weights and `src/kernels/avx512.cpp` the rest (the attention, the DiT's norms and RoPE, tanh);
+  `src/kernels/sse41-products.cpp`, `src/kernels/sse41-pack.cpp` and `src/kernels/sse41.cpp` the SSE4.1 equivalents;
   `src/kernels/dispatch.cpp` the choice of a set for the CPU and the
   precision. `src/numeric.h`: the rounding to half precision and BF16 and the int8 quantization that every set shares,
   so that the plain kernels multiply the same values.
@@ -115,8 +116,9 @@ Build with `cmake -B build && cmake --build build -j`.
 
 ## Machines
 
-- Every kernel is written here, twice: plain C++ that runs on any CPU and is the reference in tests, and an x86 version
-  with AVX-512F/BW/VL, VNNI and BF16, the set both of Muse's hosts have. VBMI, VP2INTERSECT and AMX are not used.
+- Every kernel is written here in plain C++ (running on any CPU and serving as the reference in tests), in x86
+  AVX-512F/BW/VL + VNNI + BF16 (the set both of Muse's hosts have), and in x86 SSE4.1 (no AVX, FMA or F16C).
+  VBMI, VP2INTERSECT and AMX are not used.
 - The kernels of each ISA live in a folder of their own behind one interface; another ISA is another folder.
 - At start the CPU is read with cpuid, the kernels are chosen, and the choice is logged. A CPU without the x86 set runs
   the plain kernels, and says so.
@@ -716,6 +718,37 @@ changes their commits name (ba113c8 to 95bc220, then 32c26e6). On the developmen
   the snakes, the rounding of the products' inputs and the residual sums, which the narrow units have 2 to 8 times as
   much of for each multiply-add. The tiles' panels aligned to 64 bytes ran at the same speed. So the products run near
   the peak everywhere, and what a narrow unit loses is its element-wise work.
+
+### SSE4.1 kernels on Xeon w5-3423
+
+An x86-64 SSE4.1 kernel set (`src/kernels/sse41.h`, `sse41.cpp`, `sse41-pack.cpp`, `sse41-products.cpp`) was added for
+CPUs without AVX2 (Intel Atom/Celeron/Pentium Silver, older Core/Xeon, `x86-64-v2` VMs), built strictly with `-msse4.1`
+(zero VEX, EVEX, YMM or ZMM instructions across all three object files).
+
+- **5×8 register blocking and tap-outer L1d tiling**: `5×8` tiles (`10` accumulators + `2` weight vectors + `1`
+  broadcast + `2` temps = `15/16` XMMs, zero inner-loop spills) with `kChunk = 90` for both `F32` and `int8`
+  (`pmovsxbw` + `pmaddwd` + `paddd`). For `F16` weights (no F16C), `cvtph_ps` (verified bit-exact across all 65,536
+  half-precision bit patterns) widens each `in × 8` panel once per tap into a small thread-local scratch buffer
+  (40–117 KB) before the row loop, keeping peak RSS unchanged (`1,951 MiB`) while cutting `f32` sampling time nearly in
+  half (`23.39 → 12.27 s`, raising 3-sentence `f32` RTFx from `0.392 → 0.537`).
+- **Attention and ops**: `4×4` key transposes, `5×8` `Q*K^T` scoring, `vh` packed in `[d_block][n_kv][8]` slices with
+  `weigh_values_8<5>`, 2-way unrolled softmax `exp_ps`, SSSE3/SSE3 4-row `run_rows_out1` (`phaddd`/`haddps`), SSE3
+  `addsubps` RoPE, and SSE4.1 `roundps`/`blendvps` `snake`/`tanh`/quantization.
+- **Dispatch**: `AVX-512 → AVX2 / AVX2-VNNI → SSE4.1 → plain`; `f32` and `int8` run on SSE4.1 while `bf16` remains
+  refused. `IRODORI_KERNELS=sse41` selects it explicitly and `kernels-check` verifies all four x86 backends.
+
+Measured on Intel Xeon w5-3423 (2026-12-15, GCC 16.2.1, Release, 4 threads pinned to CPUs 4–7, steal 0.00%, v5-Small-MF
+at 4 steps, 3-sentence subset = 16.3–16.4 s of speech):
+
+| Kernel set | Precision | RTFx | Sampling (s) | Codec (s) | Load (s) | Peak RSS (MiB) |
+|---|---|---|---|---|---|---|
+| `sse41` | `int8` (Q8_0) | 0.893 | 7.473 | 9.985 | 0.8 | 1,265 |
+| `sse41` | `f32` (F16) | 0.537 | 12.266 | 17.354 | 0.4 | 1,951 |
+
+On the 2.00 s short sentence (`4t`), `plain f32` ran at `0.13` RTFx (`15.14 s`), `sse41 f32` at `0.50` RTFx (`4.02 s`,
+`3.8×` faster), and `sse41 int8` at `0.73` RTFx (`2.81 s`, `5.4×` faster). `kernels-check` passed in Release, Debug and
+Clang ASan+UBSan (`141–149 dB` `int8` vs `plain` due to non-FMA `mul+add` vs `fma`, `127.9–130.9 dB` attention,
+bit-exact fused `linear_group` and `residual_units`); seeded `f32` `say` WAV matched `avx2` within 1 LSB (`94.04 dB`).
 
 ### Open questions
 

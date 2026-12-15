@@ -165,7 +165,10 @@ const Kernels & plain_kernels();
  */
 Kernels select_kernels(Precision p, const char ** why = nullptr);
 
-/** The set the checks run: the plain one when IRODORI_KERNELS=plain, at the precision IRODORI_PRECISION names (f32). */
+/** Select a named kernel set (plain, sse41, avx512) at precision `p`, verifying CPU and precision support. */
+Kernels select_kernels_by_name(const std::string & name, Precision p, const char ** why = nullptr);
+
+/** The set the checks run: IRODORI_KERNELS if set (plain, sse41, avx512), at IRODORI_PRECISION (f32). */
 Kernels kernels_from_env(const char ** why = nullptr);
 
 void set_threads(int n);
