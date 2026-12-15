@@ -1,7 +1,7 @@
 // The commands worker and say.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--codec-chunk-frames N] [--idle-release-seconds N] [--low-memory] [--threads N] [--precision f32|bf16|int8] [request options]
-//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--low-memory] [--threads N] [--precision P] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--codec-chunk-frames N] [--idle-release-seconds N] [--memory-mode resident|balanced|low] [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--memory-mode resident|balanced|low] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
 // `ready` line, then for each {"type":"synthesize","id","text","voice",...options} its `chunk` lines (base64 of 16-bit
@@ -48,6 +48,22 @@ std::vector<int16_t> pcm16(const std::vector<float> & samples) {
     return out;
 }
 
+MemoryMode parse_memory_mode(const std::string & name) {
+    if (name == "resident") return MemoryMode::Resident;
+    if (name == "balanced") return MemoryMode::Balanced;
+    if (name == "low") return MemoryMode::Low;
+    throw RequestError("invalid_argument", "--memory-mode takes resident, balanced or low", "memory_mode");
+}
+
+const char * memory_mode_name(MemoryMode m) {
+    switch (m) {
+        case MemoryMode::Resident: return "resident";
+        case MemoryMode::Balanced: return "balanced";
+        case MemoryMode::Low: return "low";
+    }
+    return "?";
+}
+
 /** The command line: the program's own flags, and the request options as text until the model says their types. */
 struct CommandLine {
     std::string model, text, out, voice;
@@ -56,7 +72,7 @@ struct CommandLine {
     int threads = 0;
     int chunk_frames = 0;  // 0 decodes each sentence whole (opt-in)
     int idle_seconds = 0;  // 0 disables idle buffer release (opt-in)
-    bool low_memory = false;
+    std::optional<MemoryMode> memory_mode;
     Precision precision = Precision::F32;
 };
 
@@ -97,13 +113,15 @@ CommandLine parse(int argc, char ** argv) {
                 o.idle_seconds > std::numeric_limits<int>::max() / 1000) {
                 throw RequestError("invalid_argument", "--idle-release-seconds needs an integer from 0 to 2147483", "idle_release_seconds");
             }
+        } else if (a == "--memory-mode") {
+            o.memory_mode = parse_memory_mode(value());
         } else if (a == "--low-memory") {
             if (has_inline) {
-                if (inline_value == "1" || inline_value == "true") o.low_memory = true;
-                else if (inline_value == "0" || inline_value == "false") o.low_memory = false;
+                if (inline_value == "1" || inline_value == "true") o.memory_mode = MemoryMode::Low;
+                else if (inline_value == "0" || inline_value == "false") o.memory_mode = MemoryMode::Resident;
                 else throw RequestError("invalid_argument", "--low-memory takes true or false", "low_memory");
             } else {
-                o.low_memory = true;
+                o.memory_mode = MemoryMode::Low;
             }
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
@@ -289,18 +307,20 @@ int say_command(const CommandLine & o, Synthesizer & synth, const Options & opti
 int serve(int argc, char ** argv) {
     const std::string command = argv[1];
     try {
-        CommandLine o = parse(argc, argv);
-        if (!o.low_memory) {
-            if (const char * mode = std::getenv("IRODORI_MEMORY_MODE"); mode && std::strcmp(mode, "low") == 0) o.low_memory = true;
+        const CommandLine o = parse(argc, argv);
+        MemoryMode mode = o.memory_mode.value_or(MemoryMode::Resident);
+        if (!o.memory_mode) {
+            if (const char * env = std::getenv("IRODORI_MEMORY_MODE"); env && *env) mode = parse_memory_mode(env);
         }
-        if (o.low_memory) configure_low_memory_allocator();
+        if (mode == MemoryMode::Low) configure_low_memory_allocator();
         if (o.threads > 0) set_threads(o.threads);
         const char * why = nullptr;
         const Kernels kernels = select_kernels(o.precision, &why);
-        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads%s\n", kernels.name, why, precision_name(kernels.precision), threads(),
-                     o.low_memory ? ", low-memory" : "");
+        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads%s%s\n", kernels.name, why, precision_name(kernels.precision), threads(),
+                     mode == MemoryMode::Resident ? "" : ", memory-mode=",
+                     mode == MemoryMode::Resident ? "" : memory_mode_name(mode));
         const Gguf model(model_file(o.model));
-        Synthesizer synth(model, kernels, o.low_memory);
+        Synthesizer synth(model, kernels, mode);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {

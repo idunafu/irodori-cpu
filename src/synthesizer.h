@@ -53,6 +53,15 @@ struct Request {
     std::vector<float> noise, speaker_draw;
 };
 
+/**
+ * Memory retention mode (opt-in; default is Resident):
+ * - Resident: keep every component packed in memory (fastest).
+ * - Balanced: stream ModernBERT text/caption layers one at a time (~240 MiB saved) while keeping Duration, DiT and
+ *   Codec resident (avoids re-packing DiT/Codec per sentence).
+ * - Low: stream text/caption layers and load/free Duration, DiT and Codec per sentence (~30 MiB idle, ~430-450 MiB peak).
+ */
+enum class MemoryMode { Resident, Balanced, Low };
+
 /** Configures glibc malloc arenas/trimming for low-memory mode; call before spawning worker threads. */
 void configure_low_memory_allocator();
 
@@ -63,7 +72,7 @@ void configure_low_memory_allocator();
  */
 class Synthesizer {
 public:
-    Synthesizer(const Gguf & model, const Kernels & kernels, bool low_memory = false);
+    Synthesizer(const Gguf & model, const Kernels & kernels, MemoryMode mode = MemoryMode::Resident);
 
     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
     Voice load_voice(const std::string & path) const;
@@ -91,7 +100,8 @@ public:
     /** Frees persistent decoder/DiT work buffers and per-thread kernel scratch, and returns free heap pages to the OS. */
     void release_buffers();
 
-    bool low_memory() const { return low_memory_; }
+    MemoryMode memory_mode() const { return mode_; }
+    bool low_memory() const { return mode_ == MemoryMode::Low; }
     int sample_rate() const { return sample_rate_; }
     bool meanflow() const { return sampler_config_.meanflow; }
     bool has_caption() const { return text_.has(Condition::Caption); }
@@ -115,7 +125,7 @@ private:
 
     const Gguf & m_;
     const Kernels & k_;
-    bool low_memory_ = false;
+    MemoryMode mode_ = MemoryMode::Resident;
     TextEncoder text_;
     mutable std::optional<SpeakerEncoder> speaker_;
     std::optional<Duration> duration_;

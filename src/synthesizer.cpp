@@ -72,9 +72,9 @@ void Synthesizer::ConditionCache::put(const std::string & key, CachedCondition v
     entries[key] = std::move(value);
 }
 
-Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, bool low_memory)
-    : m_(model), k_(kernels), low_memory_(low_memory), text_(model, kernels, low_memory) {
-    if (low_memory_) configure_low_memory_allocator();
+Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, MemoryMode mode)
+    : m_(model), k_(kernels), mode_(mode), text_(model, kernels, mode != MemoryMode::Resident) {
+    if (mode_ == MemoryMode::Low) configure_low_memory_allocator();
     sampler_config_ = read_sampler_config(m_);
     length_limits_ = read_length_limits(m_);
     sample_rate_ = (int) m_.u64("speech.sample_rate");
@@ -94,7 +94,7 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, bool low_m
         style_max_tokens_ = (int64_t) m_.u64("irodori-tts.style.max_tokens");
     }
     if (!m_.boolean("irodori-tts.duration.null_speaker")) throw std::runtime_error("the model has no null speaker, which the voice none speaks with");
-    if (!low_memory_) {
+    if (mode_ != MemoryMode::Low) {
         duration_.emplace(model, kernels);
         dit_.emplace(model, kernels);
         sampler_.emplace(*dit_, model);
@@ -104,7 +104,7 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels, bool low_m
 
 void Synthesizer::release_speaker_encoder() {
     speaker_.reset();
-    if (low_memory_) {
+    if (mode_ != MemoryMode::Resident) {
         if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
         trim_memory();
     }
@@ -188,30 +188,32 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
         c.untagged = text_.encode(u);
         c.untagged_tokens = (int64_t) u.size();
     }
+    const bool streaming_text = mode_ != MemoryMode::Resident;
+    const bool low = mode_ == MemoryMode::Low;
     // A caption is tokenized as it is written, after <s>, as the runtime's caption tokenizer takes it.
     if (!caption.empty()) {
-        if (const CachedCondition * cached = low_memory_ ? caption_cache_.find(caption) : nullptr) {
+        if (const CachedCondition * cached = streaming_text ? caption_cache_.find(caption) : nullptr) {
             c.caption = cached->state;
             c.caption_tokens = cached->tokens;
         } else {
             const std::vector<int32_t> ids_c = text_.ids(caption, caption_max_tokens_, "the voice caption");
             c.caption = text_.encode(ids_c, Condition::Caption);
             c.caption_tokens = (int64_t) ids_c.size();
-            if (low_memory_) caption_cache_.put(caption, {c.caption, c.caption_tokens});
+            if (streaming_text) caption_cache_.put(caption, {c.caption, c.caption_tokens});
         }
     }
     if (!style.empty()) {
-        if (const CachedCondition * cached = low_memory_ ? style_cache_.find(style) : nullptr) {
+        if (const CachedCondition * cached = streaming_text ? style_cache_.find(style) : nullptr) {
             c.style = cached->state;
             c.style_tokens = cached->tokens;
         } else {
             const std::vector<int32_t> ids_s = text_.ids(style, style_max_tokens_, "the style caption");
             c.style = text_.encode(ids_s, Condition::Style);
             c.style_tokens = (int64_t) ids_s.size();
-            if (low_memory_) style_cache_.put(style, {c.style, c.style_tokens});
+            if (streaming_text) style_cache_.put(style, {c.style, c.style_tokens});
         }
     }
-    if (low_memory_) trim_memory();
+    if (low) trim_memory();
     c.speaker = voice.speaker;
     c.speaker_tokens = voice.tokens;
     float predicted = 0;
@@ -222,7 +224,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
         predicted = Duration::sum(duration_->token_frames(ids, c.text, reference ? voice.speaker.data() : nullptr, c.caption, c.style));
     }
     const Length length = duration_->length(r.length, predicted);
-    if (low_memory_) {
+    if (low) {
         duration_.reset();
         trim_memory();
     }
@@ -249,7 +251,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     t0 = std::chrono::steady_clock::now();
     scope.emplace(out.stages, Stage::Sampling);
     x = sampler_->sample(prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0);
-    if (low_memory_) {
+    if (low) {
         sampler_.reset();
         dit_.reset();
         if (k_.release_scratch) parallel_each([&](int64_t) { k_.release_scratch(); });
@@ -280,7 +282,7 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
             send(part);
         }
     }
-    if (low_memory_) {
+    if (low) {
         codec_->release_buffers();
         codec_.reset();
         trim_memory();
