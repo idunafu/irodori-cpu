@@ -44,6 +44,8 @@ Muse. Earlier versions of the model are not read.
   format and the grouped linear layers, `src/kernels/avx512-codec.cpp` the codec's fused residual units and its
   single-channel conv_out, `src/kernels/avx512-products.h` what the two share, `src/kernels/avx512-pack.cpp` the
   packing of their weights and `src/kernels/avx512.cpp` the rest (the attention, the DiT's norms and RoPE, tanh);
+  `src/kernels/amx-products.cpp` and `src/kernels/amx-pack.cpp` the Linux x86-64 AMX-INT8 and AMX-BF16 products and
+  packing (delegating F32, F16, element-wise work and attention to AVX-512);
   `src/kernels/dispatch.cpp` the choice of a set for the CPU and the
   precision. `src/numeric.h`: the rounding to half precision and BF16 and the int8 quantization that every set shares,
   so that the plain kernels multiply the same values.
@@ -115,8 +117,10 @@ Build with `cmake -B build && cmake --build build -j`.
 
 ## Machines
 
-- Every kernel is written here, twice: plain C++ that runs on any CPU and is the reference in tests, and an x86 version
-  with AVX-512F/BW/VL, VNNI and BF16, the set both of Muse's hosts have. VBMI, VP2INTERSECT and AMX are not used.
+- Every kernel has a plain C++ reference that runs on any CPU, an x86-64 AVX-512F/BW/VL (+ VNNI / + BF16) version
+  (the set both of Muse's hosts have), and an optional Linux x86-64 AMX (`amx_tile` + `amx_int8` / `amx_bf16`) backend
+  for BF16 and int8 products when both CPUID and `arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)` permit it.
+  VBMI and VP2INTERSECT are not used.
 - The kernels of each ISA live in a folder of their own behind one interface; another ISA is another folder.
 - At start the CPU is read with cpuid, the kernels are chosen, and the choice is logged. A CPU without the x86 set runs
   the plain kernels, and says so.
@@ -716,6 +720,28 @@ changes their commits name (ba113c8 to 95bc220, then 32c26e6). On the developmen
   the snakes, the rounding of the products' inputs and the residual sums, which the narrow units have 2 to 8 times as
   much of for each multiply-add. The tiles' panels aligned to 64 bytes ran at the same speed. So the products run near
   the peak everywhere, and what a narrow unit loses is its element-wise work.
+
+### AMX-INT8 and AMX-BF16 on Xeon w5-3423
+
+On Linux x86-64 CPUs with `amx_tile` and `amx_int8` / `amx_bf16` (and `AVX-512F/BW/VL` + `VNNI` / `BF16`),
+`select_kernels` requests `XFEATURE_XTILEDATA` via `arch_prctl` and selects the AMX backend (`amx-pack.cpp`,
+`amx-products.cpp`) for `--precision int8` and `bf16`, falling back to AVX-512 with a message if the OS denies
+permission. `tdpbssd` multiplies signed int8 directly (no `+128` offset or `w.sums`), and `tdpbf16ps` accumulates all
+convolution taps in float32 tile registers before one store. Grouped DiT projections (`linear_group`) share the rounded
+input and fused AVX-512 modulation (signed int8 padded to 64 bytes for AMX) in one dispatch.
+
+Measured on Intel Xeon w5-3423 (2026-12-14, booted 2026-12-11 14:33 JST, kernel 7.3.8-zen1-1-zen, GCC 16.2.1, Release,
+steal 0%, 4 threads on CPUs 4–7, 2 threads on CPUs 8–9, v5-Small-MF at 4 steps, medians of three alternating pairs
+excluding load):
+
+- Against AVX-512 `62d7b98` (initial AMX `8c0cd1f`):
+  - `int8`, 4t, 20 sentences (143.3 s): RTFx `7.746 → 12.316` (`1.59×`, sampling `7.54 → 4.88 s`, codec `9.66 → 5.42 s`, peak RSS `2,038 MiB`)
+  - `bf16`, 4t, 3 sentences (16.3 s): RTFx `1.827 → 9.325` (`5.10×`, sampling `3.39 → 0.87 s`, codec `5.36 → 0.71 s`; 20 sentences AMX `9.930`, peak RSS `3,066 MiB`)
+  - `int8`, 2t, 3 sentences: `5.233 → 8.838` (`1.69×`); `bf16`, 2t, 3 sentences: `1.229 → 7.310` (`5.95×`)
+- With grouped DiT projections (`linear_group` + fused modulation, 3 sentences, 4t):
+  - `int8`: RTFx `10.777 → 12.086` (sampling `0.640 → 0.485 s`, vs AVX-512 `2545155` `8.383`)
+  - `bf16`: RTFx `9.054 → 10.372` (sampling `0.863 → 0.696 s`, vs AVX-512 `2545155` `1.876`)
+- `build/peak 4` reached `7,491–8,420` GFLOPS (AMX-BF16) and `16,987–19,808` G ops/s (AMX-INT8).
 
 ### Open questions
 

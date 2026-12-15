@@ -110,7 +110,7 @@ struct Input {
             float * tmp = ((pre || mod) && w.format == Format::Int8) ? t_pre_row.get(in) : nullptr;
             for (int64_t r = c * chunk; r < std::min(t, (c + 1) * chunk); r++) {
                 if (mod) {
-                    round_modulated_row(w, x_in + r * in, *mod, tmp, bf16 ? bf16 + r * row : nullptr,
+                    round_modulated_row(w, x_in + r * in, *mod, tmp, row, bf16 ? bf16 + r * row : nullptr,
                                         u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
                 } else if (pre) {
                     snake_round_row(w, x_in + r * in, *pre, tmp, bf16 ? bf16 + r * row : nullptr,

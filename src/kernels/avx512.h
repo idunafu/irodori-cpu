@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 
 #include "kernels.h"
 #include "numeric.h"
@@ -85,10 +86,12 @@ inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8
 /**
  * RMSNorm + AdaLN modulation fused directly into round_row(): BF16 converts in registers with zero intermediate writes;
  * int8 tracks max(|y|) while writing one L1 row buffer `tmp` [in], skipping round_row's first pass. Matches
- * rms_norm_modulate() followed by round_row() to the bit.
+ * rms_norm_modulate() followed by round_row() to the bit. AMX takes signed bytes and pads each row to 64 bytes,
+ * while VNNI takes unsigned bytes with a +128 offset.
  */
+template <typename Byte>
 inline void round_modulated_row(const Packed & w, const float * xr, const RmsModulate & mod, float * tmp,
-                                uint16_t * bf16, uint8_t * u8, float * scale) {
+                                int64_t padded, uint16_t * bf16, Byte * bytes, float * scale) {
     const int64_t in = w.in;
     const __m512 norm = _mm512_set1_ps(rms_scale(xr, in, mod.eps));
     const __m512 one = _mm512_set1_ps(1.0f);
@@ -110,7 +113,7 @@ inline void round_modulated_row(const Packed & w, const float * xr, const RmsMod
             _mm512_store_ps(tail, _mm512_fmadd_ps(_mm512_mul_ps(xv, norm), sv, sh));
             for (int64_t k = 0; i + k < in; k++) bf16[i + k] = bf16_bits(tail[k]);
         }
-        if (even(in) > in) bf16[in] = 0;
+        std::fill(bf16 + in, bf16 + padded, 0);
         return;
     }
     __m512 most = _mm512_setzero_ps();
@@ -125,12 +128,14 @@ inline void round_modulated_row(const Packed & w, const float * xr, const RmsMod
     }
     const float m = _mm512_reduce_max_ps(most);
     const __m512 inverse = _mm512_set1_ps(m > 0 ? 127.0f / m : 0.0f);
-    const __m128i offset = _mm_set1_epi8((char) 0x80);
-    for (int64_t i = 0; i < blocks(in) * kBlock; i += 16) {
+    constexpr Byte offset = std::is_signed_v<Byte> ? 0 : 128;
+    int64_t i = 0;
+    for (; i < in; i += 16) {
         const __m512 v = _mm512_maskz_loadu_ps(lanes(in - i), tmp + i);
         const __m512i q = _mm512_cvt_roundps_epi32(_mm512_mul_ps(v, inverse), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(u8 + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), offset));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(bytes + i), _mm_xor_si128(_mm512_cvtepi32_epi8(q), _mm_set1_epi8((char) offset)));
     }
+    std::fill(bytes + i, bytes + padded, offset);
     *scale = m / 127.0f;
 }
 
