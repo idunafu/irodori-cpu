@@ -1,5 +1,5 @@
 // The x86 kernels with SSE4.1 (and SSE/SSE2/SSE3/SSSE3; no AVX, FMA or F16C), for CPUs without AVX2 such as
-// Intel Atom/Celeron/Pentium Silver and x86-64-v2 virtual machines. Matrix products are in sse41-products.cpp.
+// Intel Atom/Celeron/Pentium Silver and x86-64-v2 virtual machines. Matrix products are in products.cpp.
 
 #include <smmintrin.h>
 

@@ -44,7 +44,7 @@ Muse. Earlier versions of the model are not read.
   format and the grouped linear layers, `src/kernels/avx512-codec.cpp` the codec's fused residual units and its
   single-channel conv_out, `src/kernels/avx512-products.h` what the two share, `src/kernels/avx512-pack.cpp` the
   packing of their weights and `src/kernels/avx512.cpp` the rest (the attention, the DiT's norms and RoPE, tanh);
-  `src/kernels/sse41-products.cpp`, `src/kernels/sse41-pack.cpp` and `src/kernels/sse41.cpp` the SSE4.1 equivalents;
+  `src/kernels/sse41/` (`products.cpp`, `pack.cpp` and `sse41.cpp`) the SSE4.1 equivalents;
   `src/kernels/dispatch.cpp` the choice of a set for the CPU and the
   precision. `src/numeric.h`: the rounding to half precision and BF16 and the int8 quantization that every set shares,
   so that the plain kernels multiply the same values.
@@ -721,7 +721,7 @@ changes their commits name (ba113c8 to 95bc220, then 32c26e6). On the developmen
 
 ### SSE4.1 kernels on Xeon w5-3423
 
-An x86-64 SSE4.1 kernel set (`src/kernels/sse41.h`, `sse41.cpp`, `sse41-pack.cpp`, `sse41-products.cpp`) was added for
+An x86-64 SSE4.1 kernel set (`src/kernels/sse41/`: `sse41.h`, `sse41.cpp`, `pack.cpp`, `products.cpp`) was added for
 CPUs without AVX2 (Intel Atom/Celeron/Pentium Silver, older Core/Xeon, `x86-64-v2` VMs), built strictly with `-msse4.1`
 (zero VEX, EVEX, YMM or ZMM instructions across all three object files).
 
