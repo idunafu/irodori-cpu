@@ -22,6 +22,9 @@ public:
     /** The samples of latent[frames, 32], decoded at once: frames * hop of them. One call at a time, as it keeps buffers. */
     std::vector<float> decode(const std::vector<float> & latent, const Stage & stage = nullptr) const;
 
+    /** Frees the decoder's persistent buffers and per-thread chunk/kernel scratch. */
+    void release_buffers();
+
     /** The latent frames on either side of a frame that its samples depend on. */
     int reach() const { return reach_; }
 

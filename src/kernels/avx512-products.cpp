@@ -353,6 +353,13 @@ void convolve_transposed(const float * x, int64_t t, const Packed & w, const flo
 
 }  // namespace
 
+void release_products_scratch() {
+    for (auto & a : t_bf16) a = {};
+    for (auto & a : t_u8) a = {};
+    for (auto & a : t_scales) a = {};
+    t_pre_row = {};
+}
+
 void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) {
     convolve(x, t, w, bias, dilation, y, nullptr);
 }

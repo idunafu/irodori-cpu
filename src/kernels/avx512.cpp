@@ -322,6 +322,8 @@ void score_and_weigh(const float * q, int64_t r0, int64_t nr, int64_t width, int
     }
 }
 
+thread_local std::vector<float> t_attn_kt, t_attn_vh, t_attn_s;
+
 // Each head's keys are transposed in blocks of 32 via 16x16 AVX-512 transposes directly from the input segments.
 // A query broadcast feeds two vectors of scores and 12 queries share each pair of key vectors.
 void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs, int64_t heads,
@@ -332,7 +334,7 @@ void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs,
     constexpr int64_t kQ = 12, kKeys = 32;
     const int64_t width = heads * head_dim, padded = (n_kv + kKeys - 1) / kKeys * kKeys;
     parallel_for(heads, [&](int64_t h) {
-        thread_local std::vector<float> kt, vh, s;
+        auto & kt = t_attn_kt, & vh = t_attn_vh, & s = t_attn_s;
         kt.resize((size_t) (head_dim * padded));
         vh.resize((size_t) (n_kv * head_dim));
         s.resize((size_t) (kQ * padded));
@@ -341,6 +343,15 @@ void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs,
             score_and_weigh(q, r0, std::min(kQ, n_q - r0), width, h, head_dim, scale, kt.data(), vh.data(), n_kv, padded, s.data(), y);
         }
     });
+}
+
+void release_scratch() {
+    std::vector<float>().swap(t_attn_kt);
+    std::vector<float>().swap(t_attn_vh);
+    std::vector<float>().swap(t_attn_s);
+    avx512::release_products_scratch();
+    avx512::release_codec_scratch();
+    avx512::release_pack_scratch();
 }
 
 }  // namespace
@@ -379,7 +390,7 @@ const Kernels & avx512_kernels() {
     static const Kernels k{"avx512", Precision::F32, avx512::pack, avx512::conv1d, avx512::linear_group,
                            avx512::conv_transpose, avx512::snake, avx512::snake_conv1d, avx512::snake_conv_transpose,
                            avx512::residual_units, attention, swiglu, sigmoid_gate, tanh_op, avx512::rms_norm_modulate,
-                           qk_norm_rope, add_gated};
+                           qk_norm_rope, add_gated, release_scratch};
     return k;
 }
 

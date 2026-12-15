@@ -16,6 +16,9 @@ namespace {
 
 constexpr int kResidualUnits = 3;
 
+thread_local std::unique_ptr<float[]> t_chunk_buf[2];
+thread_local int64_t t_chunk_cap = 0;
+
 }  // namespace
 
 Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels) {
@@ -106,6 +109,16 @@ const Codec::Conv & Codec::conv(const std::string & name) const {
 Snake Codec::snake(const std::string & name) const {
     const SnakeParams & s = snakes_.at(name);
     return {s.alpha.data(), s.inv_alpha.data()};
+}
+
+void Codec::release_buffers() {
+    for (auto & b : buffers_) b.reset();
+    kept_ = 0;
+    parallel_each([&](int64_t) {
+        for (auto & b : t_chunk_buf) b.reset();
+        t_chunk_cap = 0;
+        if (k_.release_scratch) k_.release_scratch();
+    });
 }
 
 std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {
@@ -233,14 +246,12 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage 
     std::vector<float> samples((size_t) suffix_t);
     const float * base_x = x;
     parallel_for(n_chunks, [&](int64_t ch) {
-        thread_local std::unique_ptr<float[]> t_buf[2];
-        thread_local int64_t t_cap = 0;
-        if (max_chunk_elems > t_cap) {
-            for (auto & b : t_buf) b.reset(new float[(size_t) max_chunk_elems]);
-            t_cap = max_chunk_elems;
+        if (max_chunk_elems > t_chunk_cap) {
+            for (auto & b : t_chunk_buf) b.reset(new float[(size_t) max_chunk_elems]);
+            t_chunk_cap = max_chunk_elems;
         }
-        float * ca = t_buf[0].get();
-        float * cb = t_buf[1].get();
+        float * ca = t_chunk_buf[0].get();
+        float * cb = t_chunk_buf[1].get();
         const int64_t i0 = ch * t / n_chunks;
         const int64_t i1 = (ch + 1) * t / n_chunks;
         int64_t want_lo = i0, want_hi = i1, full_T = t;

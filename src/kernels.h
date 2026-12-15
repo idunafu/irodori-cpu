@@ -157,6 +157,9 @@ struct Kernels {
 
     /** x[r, i] += d[r, i] * gate[i], for r < rows, i < dim. */
     void (*add_gated)(float * x, const float * d, const float * gate, int64_t rows, int64_t dim);
+
+    /** Frees the calling thread's scratch buffers; invoke on every active thread via parallel_each. */
+    void (*release_scratch)() = nullptr;
 };
 
 const Kernels & plain_kernels();

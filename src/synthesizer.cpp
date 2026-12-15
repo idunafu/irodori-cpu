@@ -3,6 +3,9 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "error.h"
 #include "text-normalizer.h"
@@ -79,6 +82,14 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     const Tensor & t = file.tensor("latent");
     if (t.ne[0] != latent_dim_) throw std::runtime_error(path + "'s latent does not fit the model");
     return voice_from_latent(std::vector<float>(t.f32(), t.f32() + t.elements()));
+}
+
+void Synthesizer::release_buffers() {
+    codec_.release_buffers();
+    dit_.release_buffers();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice) {

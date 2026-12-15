@@ -39,6 +39,9 @@ void snake_conv_transpose(const float * x, int64_t t, const Snake & s, float * w
                           int64_t stride, float * y);
 float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work);
 void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y);
+void release_products_scratch();
+void release_codec_scratch();
+void release_pack_scratch();
 
 inline __mmask16 lanes(int64_t n) { return n >= 16 ? (__mmask16) 0xffff : n <= 0 ? (__mmask16) 0 : (__mmask16) ((1u << n) - 1); }
 

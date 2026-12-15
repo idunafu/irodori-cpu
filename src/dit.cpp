@@ -253,4 +253,12 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
     return linears_.apply("dit.out_proj.weight", x, rows_all);
 }
 
+void Dit::release_buffers() {
+    for (auto * b : {&buf_y_, &buf_h_, &buf_q_, &buf_k_, &buf_v_, &buf_g_, &buf_a_, &buf_u_, &rope_}) {
+        std::vector<float>().swap(*b);
+    }
+    rope_frames_ = 0;
+    modulations_.clear();
+}
+
 }  // namespace irodori

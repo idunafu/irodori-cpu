@@ -11,6 +11,15 @@ namespace irodori {
 /** Runs call(ctx, i) for i in [0, n) on `workers` threads, the caller's among them. */
 void run_parallel(int64_t n, int workers, void (*call)(void * ctx, int64_t i), void * ctx);
 
+/** Runs call(ctx, worker_index) once on the caller's thread and on every existing pool thread, without spawning new ones. */
+void run_each(void (*call)(void * ctx, int64_t i), void * ctx);
+
+template <typename F> void parallel_each(F && fn) {
+    using Fn = std::remove_reference_t<F>;
+    run_each([](void * f, int64_t i) { (*static_cast<Fn *>(f))(i); },
+             const_cast<void *>(static_cast<const void *>(&fn)));
+}
+
 /** Whether this thread is inside a parallel_for, whose nested calls run on it alone. */
 bool in_parallel();
 

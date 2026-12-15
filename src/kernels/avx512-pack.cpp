@@ -303,7 +303,18 @@ void pack_q8(const Source & w, Packed & p) {
     p.values = p.store.get();
 }
 
+thread_local std::vector<uint16_t> t_stage_u16, t_stage_bf16;
+thread_local std::vector<float> t_stage_row;
+thread_local std::vector<int8_t> t_stage_q;
+
 }  // namespace
+
+void release_pack_scratch() {
+    std::vector<uint16_t>().swap(t_stage_u16);
+    std::vector<uint16_t>().swap(t_stage_bf16);
+    std::vector<float>().swap(t_stage_row);
+    std::vector<int8_t>().swap(t_stage_q);
+}
 
 /*
  * The layouts, so that a tile reads its weights in order, the channels past `out` zero:
@@ -352,32 +363,28 @@ void pack(const Source & w, Format format, Packed & p) {
             return;
         }
         if (format == Format::F16) {
-            thread_local std::vector<uint16_t> stage_u16;
-            stage_u16.resize((size_t) (cols * in));
-            for (int64_t o = 0; o < cols; o++) source_row_f16(w, tap, first + o, stage_u16.data() + o * in);
-            transpose_u16_panel<kCols>(stage_u16.data(), in, cols, in, reinterpret_cast<uint16_t *>(panel));
+            t_stage_u16.resize((size_t) (cols * in));
+            for (int64_t o = 0; o < cols; o++) source_row_f16(w, tap, first + o, t_stage_u16.data() + o * in);
+            transpose_u16_panel<kCols>(t_stage_u16.data(), in, cols, in, reinterpret_cast<uint16_t *>(panel));
             return;
         }
         if (format == Format::BF16) {
-            thread_local std::vector<uint16_t> stage_bf16;
-            stage_bf16.resize((size_t) (cols * in2));
-            for (int64_t o = 0; o < cols; o++) source_row_bf16(w, tap, first + o, stage_bf16.data() + o * in2, in2);
-            transpose_u32_panel<kCols>(reinterpret_cast<const uint32_t *>(stage_bf16.data()), in2 / 2, cols, in2 / 2,
+            t_stage_bf16.resize((size_t) (cols * in2));
+            for (int64_t o = 0; o < cols; o++) source_row_bf16(w, tap, first + o, t_stage_bf16.data() + o * in2, in2);
+            transpose_u32_panel<kCols>(reinterpret_cast<const uint32_t *>(t_stage_bf16.data()), in2 / 2, cols, in2 / 2,
                                        reinterpret_cast<uint32_t *>(panel));
             return;
         }
-        thread_local std::vector<float> row;
-        thread_local std::vector<int8_t> stage_q;
-        row.resize((size_t) in);
-        stage_q.resize((size_t) (cols * padded));
+        t_stage_row.resize((size_t) in);
+        t_stage_q.resize((size_t) (cols * padded));
         for (int64_t o = 0; o < cols; o++) {
-            const float m = source_row_max(w, tap, first + o, row.data());
+            const float m = source_row_max(w, tap, first + o, t_stage_row.data());
             int32_t sum;
-            const float scale = quantize_row(row.data(), in, padded, m, stage_q.data() + o * padded, &sum);
+            const float scale = quantize_row(t_stage_row.data(), in, padded, m, t_stage_q.data() + o * padded, &sum);
             p.scales[(size_t) (job * kCols8 + o)] = scale;
             p.sums[(size_t) (job * kCols8 + o)] = -128 * sum;
         }
-        transpose_u32_panel<kCols8>(reinterpret_cast<const uint32_t *>(stage_q.data()), padded / 4, cols, padded / 4,
+        transpose_u32_panel<kCols8>(reinterpret_cast<const uint32_t *>(t_stage_q.data()), padded / 4, cols, padded / 4,
                                    reinterpret_cast<uint32_t *>(panel));
     });
     p.values = p.store.get();

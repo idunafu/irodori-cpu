@@ -78,6 +78,9 @@ public:
 
     int64_t dim() const { return dim_; }
 
+    /** Frees the step work buffers, RoPE table and cached time modulations. */
+    void release_buffers();
+
 private:
     /** Per block, at one time: the attention's and the FFN's shift, scale and tanh'd gate, [dim] each. */
     struct Modulation {

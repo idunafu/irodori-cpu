@@ -1,6 +1,6 @@
 // The commands worker and say.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--idle-release-seconds N] [--threads N] [--precision f32|bf16|int8] [request options]
 //   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
@@ -12,15 +12,20 @@
 // Messages about the run go to stderr.
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <string>
 #include <vector>
+
+#include <poll.h>
+#include <unistd.h>
 
 #include "error.h"
 #include "models.h"
@@ -48,6 +53,7 @@ struct CommandLine {
     std::map<std::string, std::string> voices;
     std::vector<std::pair<std::string, std::string>> flags;  // option name, its text ("" for a boolean alone)
     int threads = 0;
+    int idle_seconds = 0;  // 0 disables idle buffer release (opt-in)
     Precision precision = Precision::F32;
 };
 
@@ -73,6 +79,14 @@ CommandLine parse(int argc, char ** argv) {
             const size_t eq = v.find('=');
             if (eq == std::string::npos || eq == 0) throw std::runtime_error("--add-voice takes NAME=FILE");
             o.voices[v.substr(0, eq)] = v.substr(eq + 1);
+        } else if (a == "--idle-release-seconds" && std::string(argv[1]) == "worker") {
+            const std::string v = value();
+            const char * end = v.data() + v.size();
+            const auto parsed = std::from_chars(v.data(), end, o.idle_seconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || o.idle_seconds < 0 ||
+                o.idle_seconds > std::numeric_limits<int>::max() / 1000) {
+                throw RequestError("invalid_argument", "--idle-release-seconds needs an integer from 0 to 2147483", "idle_release_seconds");
+            }
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
         } else if (a == "--precision") {
@@ -130,6 +144,42 @@ std::string error_line(const std::string & id, const std::string & code, const s
            "\",\"option\":" + (option.empty() ? std::string("null") : json_string(option)) + ",\"message\":" + json_string(message) + "}}";
 }
 
+// Read one line from stdin without stdio buffering so poll() observes unread bytes accurately.
+// When idle_seconds > 0, releases work buffers once stdin stays quiet for that interval.
+bool read_request(std::string & pending, std::string & line, Synthesizer & synth, int idle_seconds) {
+    int timeout = idle_seconds > 0 ? idle_seconds * 1000 : -1;
+    line.clear();
+    for (;;) {
+        const size_t end = pending.find('\n');
+        if (end != std::string::npos) {
+            line.append(pending, 0, end);
+            pending.erase(0, end + 1);
+            return true;
+        }
+        line += pending;
+        pending.clear();
+        if (timeout >= 0) {
+            pollfd input{STDIN_FILENO, POLLIN, 0};
+            const int ready = poll(&input, 1, timeout);
+            if (ready == 0) {
+                synth.release_buffers();
+                timeout = -1;
+                continue;
+            }
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("cannot wait for a request from stdin");
+            }
+        }
+        char bytes[8192];
+        const ssize_t n = read(STDIN_FILENO, bytes, sizeof bytes);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) throw std::runtime_error("cannot read a request from stdin");
+        if (n == 0) return !line.empty();
+        pending.assign(bytes, (size_t) n);
+    }
+}
+
 int worker(const CommandLine & o, Synthesizer & synth, const Options & options, const Gguf & model) {
     const Values defaults = flag_values(o, options);
     std::map<std::string, Voice> voices;
@@ -141,7 +191,8 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
         ",\"sample_rate\":" + std::to_string(synth.sample_rate()) + ",\"voices\":[" + names + "]}}");
     std::random_device device;
-    for (std::string line; std::getline(std::cin, line);) {
+    std::string pending, line;
+    while (read_request(pending, line, synth, o.idle_seconds)) {
         if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
         std::string id;
         try {

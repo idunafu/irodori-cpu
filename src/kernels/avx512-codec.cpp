@@ -224,6 +224,15 @@ void unit(const float * x, float * out, int64_t t, const ResidualUnit & u, const
 
 }  // namespace
 
+void release_codec_scratch() {
+    t_unit_h = {};
+    t_unit_x = {};
+    t_unit_a = {};
+    t_unit_scales = {};
+    t_unit_bf16 = {};
+    t_unit_u8 = {};
+}
+
 float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
     if (n == 0) return x;
     if (!rounds_input(*us[0].conv1)) {
