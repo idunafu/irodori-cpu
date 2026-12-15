@@ -61,6 +61,8 @@ public:
     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
     Voice load_voice(const std::string & path) const;
     Voice voice_from_latent(const std::vector<float> & latent) const;
+    /** Frees the speaker encoder once all voices are loaded; a later latent voice reloads it on demand. */
+    void release_speaker_encoder() { speaker_.reset(); }
 
     struct Result {
         std::vector<float> samples;
@@ -84,15 +86,16 @@ public:
 
 private:
     const Gguf & m_;
+    const Kernels & k_;
     TextEncoder text_;
-    SpeakerEncoder speaker_;
+    mutable std::optional<SpeakerEncoder> speaker_;
     Duration duration_;
     Dit dit_;
     Sampler sampler_;
     Codec codec_;
     TailCut tail_;
     std::string caption_prefix_, style_prefix_;
-    int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0;
+    int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0, speaker_dim_ = 0;
     int latent_dim_;
     bool tags_;
 };

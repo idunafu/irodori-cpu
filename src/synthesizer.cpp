@@ -36,9 +36,10 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
 }  // namespace
 
 Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
-    : m_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
+    : m_(model), k_(kernels), text_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
       codec_(model, kernels) {
     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
+    speaker_dim_ = (int64_t) m_.u64("irodori-tts.speaker.dim");
     tail_.window = (int) m_.u64("irodori-tts.tail.window");
     tail_.std_threshold = (float) m_.f64("irodori-tts.tail.std_threshold");
     tail_.mean_threshold = (float) m_.f64("irodori-tts.tail.mean_threshold");
@@ -55,9 +56,10 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
 }
 
 Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
+    if (!speaker_) speaker_.emplace(m_, k_);
     Voice v;
-    v.speaker = speaker_.encode(latent);
-    v.tokens = (int64_t) v.speaker.size() / speaker_.dim();
+    v.speaker = speaker_->encode(latent);
+    v.tokens = (int64_t) v.speaker.size() / speaker_->dim();
     return v;
 }
 
@@ -68,7 +70,7 @@ Voice Synthesizer::load_voice(const std::string & path) const {
     }
     if (file.str("irodori-tts-voice.source") == "embedding") {
         const Tensor & t = file.tensor("speaker");
-        if (t.ne[0] != speaker_.dim()) throw std::runtime_error(path + "'s speaker condition does not fit the model");
+        if (t.ne[0] != speaker_dim_) throw std::runtime_error(path + "'s speaker condition does not fit the model");
         Voice v;
         v.speaker.assign(t.f32(), t.f32() + t.elements());
         v.tokens = t.ne[1];

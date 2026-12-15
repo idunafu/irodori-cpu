@@ -135,6 +135,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
     std::map<std::string, Voice> voices;
     voices["none"] = Voice{};
     for (const auto & [name, path] : o.voices) voices[name] = synth.load_voice(path);
+    synth.release_speaker_encoder();
     std::string names;
     for (const auto & [name, voice] : voices) names += (names.empty() ? "" : ",") + json_string(name);
     say("{\"type\":\"ready\",\"protocol\":4,\"defaults\":" + values_json(defaults) + ",\"model\":{\"name\":" + json_string(model.str("general.name")) +
@@ -198,6 +199,7 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
 int say_command(const CommandLine & o, Synthesizer & synth, const Options & options) {
     if (o.text.empty() || o.out.empty()) throw std::runtime_error("say needs --text and -o");
     const Voice voice = o.voice.empty() || o.voice == "none" ? Voice{} : synth.load_voice(o.voice);
+    synth.release_speaker_encoder();
     const Request r = options.request(o.text, flag_values(o, options), 0);
     const Synthesizer::Result result = synth.synthesize(r, voice);
     write_wav(o.out, result.samples, synth.sample_rate());
