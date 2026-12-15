@@ -92,6 +92,17 @@ int main(int argc, char ** argv) {
                 if (!same) std::printf("  the chunked decoder differs from the whole layers on %lld frames\n", (long long) frames);
                 ok = ok && same;
             }
+            for (const int64_t step : {(int64_t) 1, (int64_t) 7, (int64_t) 16}) {
+                std::vector<float> ranged;
+                ranged.reserve(samples.size());
+                for (int64_t f = 0; f < xs.shape[1]; f += step) {
+                    const std::vector<float> p = codec.decode_range(latent, f, std::min(xs.shape[1], f + step));
+                    ranged.insert(ranged.end(), p.begin(), p.end());
+                }
+                const bool same = ranged.size() == samples.size() && std::memcmp(ranged.data(), samples.data(), samples.size() * sizeof(float)) == 0;
+                if (!same) std::printf("  decode_range(step=%lld) differs from whole decode\n", (long long) step);
+                ok = ok && same;
+            }
         }
         std::printf(ok ? "ok\n" : "FAILED\n");
         return ok ? 0 : 1;

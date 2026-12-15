@@ -1,6 +1,6 @@
 // The commands worker and say.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--idle-release-seconds N] [--low-memory] [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--codec-chunk-frames N] [--idle-release-seconds N] [--low-memory] [--threads N] [--precision f32|bf16|int8] [request options]
 //   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--low-memory] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
@@ -54,6 +54,7 @@ struct CommandLine {
     std::map<std::string, std::string> voices;
     std::vector<std::pair<std::string, std::string>> flags;  // option name, its text ("" for a boolean alone)
     int threads = 0;
+    int chunk_frames = 0;  // 0 decodes each sentence whole (opt-in)
     int idle_seconds = 0;  // 0 disables idle buffer release (opt-in)
     bool low_memory = false;
     Precision precision = Precision::F32;
@@ -81,6 +82,13 @@ CommandLine parse(int argc, char ** argv) {
             const size_t eq = v.find('=');
             if (eq == std::string::npos || eq == 0) throw std::runtime_error("--add-voice takes NAME=FILE");
             o.voices[v.substr(0, eq)] = v.substr(eq + 1);
+        } else if (a == "--codec-chunk-frames" && std::string(argv[1]) == "worker") {
+            const std::string v = value();
+            const char * end = v.data() + v.size();
+            const auto parsed = std::from_chars(v.data(), end, o.chunk_frames);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || o.chunk_frames <= 0) {
+                throw RequestError("invalid_argument", "--codec-chunk-frames needs a positive integer", "codec_chunk_frames");
+            }
         } else if (a == "--idle-release-seconds" && std::string(argv[1]) == "worker") {
             const std::string v = value();
             const char * end = v.data() + v.size();
@@ -236,17 +244,22 @@ int worker(const CommandLine & o, Synthesizer & synth, const Options & options, 
             if (found == voices.end()) throw RequestError("invalid_argument", "no voice named " + std::get<std::string>(voice->second) + " was added", "voice");
             const uint64_t drawn = ((uint64_t) device() << 32 | device()) & ((1ull << 53) - 1);
             const Request r = options.request(std::get<std::string>(*text), values, drawn);
-            const Synthesizer::Result result = synth.synthesize(r, found->second);
-            const std::vector<int16_t> pcm = pcm16(result.samples);
-            for (size_t at = 0, seq = 0; at < pcm.size(); at += kChunkSamples, seq++) {
-                const size_t n = std::min(kChunkSamples, pcm.size() - at);
-                say("{\"type\":\"chunk\",\"id\":" + json_string(id) + ",\"seq\":" + std::to_string(seq) + ",\"pcm\":\"" +
-                    base64(reinterpret_cast<const uint8_t *>(pcm.data() + at), n * 2) + "\"}");
-            }
+            size_t seq = 0, samples = 0;
+            auto emit = [&](const std::vector<float> & audio) {
+                const std::vector<int16_t> pcm = pcm16(audio);
+                for (size_t at = 0; at < pcm.size(); at += kChunkSamples, seq++) {
+                    const size_t n = std::min(kChunkSamples, pcm.size() - at);
+                    say("{\"type\":\"chunk\",\"id\":" + json_string(id) + ",\"seq\":" + std::to_string(seq) + ",\"pcm\":\"" +
+                        base64(reinterpret_cast<const uint8_t *>(pcm.data() + at), n * 2) + "\"}");
+                }
+                samples += pcm.size();
+            };
+            const Synthesizer::Result result = synth.synthesize(r, found->second, o.chunk_frames, emit);
+            if (o.chunk_frames == 0) emit(result.samples);
             char times[160];
             std::snprintf(times, sizeof times, ",\"frames\":%d,\"text_seconds\":%.3f,\"sampling_seconds\":%.3f,\"codec_seconds\":%.3f", result.frames,
                           result.text_seconds, result.sampling_seconds, result.codec_seconds);
-            say("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(pcm.size()) +
+            say("{\"type\":\"end\",\"id\":" + json_string(id) + ",\"seed\":" + std::to_string(r.seed) + ",\"samples\":" + std::to_string(samples) +
                 ",\"stop\":\"complete\"" + times + stages_json(result.stages) + "}");
         } catch (const RequestError & e) {
             say(error_line(id, e.code, e.option, e.what()));

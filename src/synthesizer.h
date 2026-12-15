@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -78,8 +79,14 @@ public:
         StageCounts stages;
     };
 
-    /** The speech of `r` in `voice`; a request the runtime would refuse throws RequestError naming the option. */
-    Result synthesize(const Request & r, const Voice & voice);
+    using Audio = std::function<void(const std::vector<float> &)>;
+
+    /**
+     * The speech of `r` in `voice`; a request the runtime would refuse throws RequestError naming the option.
+     * When `chunk_frames > 0`, decodes and delivers audio synchronously to `send` in ranges of `chunk_frames` latent
+     * frames and leaves Result::samples empty.
+     */
+    Result synthesize(const Request & r, const Voice & voice, int chunk_frames = 0, const Audio & send = {});
 
     /** Frees persistent decoder/DiT work buffers and per-thread kernel scratch, and returns free heap pages to the OS. */
     void release_buffers();

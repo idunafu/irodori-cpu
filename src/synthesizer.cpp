@@ -143,7 +143,8 @@ void Synthesizer::release_buffers() {
     trim_memory();
 }
 
-Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice) {
+Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, int chunk_frames, const Audio & send) {
+    if (chunk_frames < 0 || (chunk_frames > 0 && !send)) throw std::invalid_argument("chunked decoding needs a positive size and an audio sink");
     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
     const bool reference = voice.tokens > 0;
     if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
@@ -265,10 +266,20 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
     scope.emplace(out.stages, Stage::Codec);
     if (!codec_) codec_.emplace(m_, k_);
     // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
-    const int decoded = std::min(length.frames, (int) ((samples + codec_->hop() - 1) / codec_->hop()) + codec_->reach());
+    const int64_t hop = codec_->hop(), frames = (samples + hop - 1) / hop;
+    const int64_t decoded = std::min<int64_t>(length.frames, frames + codec_->reach());
     x.resize((size_t) decoded * latent_dim_);
-    out.samples = codec_->decode(x);
-    out.samples.resize((size_t) samples);
+    if (chunk_frames == 0) {
+        out.samples = codec_->decode(x);
+        out.samples.resize((size_t) samples);
+    } else {
+        for (int64_t first = 0; first < frames; first += chunk_frames) {
+            const int64_t end = std::min(frames, first + chunk_frames);
+            std::vector<float> part = codec_->decode_range(x, first, end);
+            if (end == frames) part.resize((size_t) (samples - first * hop));
+            send(part);
+        }
+    }
     if (low_memory_) {
         codec_->release_buffers();
         codec_.reset();

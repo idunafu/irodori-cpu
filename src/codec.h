@@ -22,6 +22,9 @@ public:
     /** The samples of latent[frames, 32], decoded at once: frames * hop of them. One call at a time, as it keeps buffers. */
     std::vector<float> decode(const std::vector<float> & latent, const Stage & stage = nullptr) const;
 
+    /** Decodes latent frames [first, end) using surrounding context from the same utterance, bit-identical to decode(). */
+    std::vector<float> decode_range(const std::vector<float> & latent, int64_t first, int64_t end) const;
+
     /** Frees the decoder's persistent buffers and per-thread chunk/kernel scratch. */
     void release_buffers();
 
@@ -46,6 +49,7 @@ private:
     void add_snake(const std::string & name);
     const Conv & conv(const std::string & name) const;
     Snake snake(const std::string & name) const;
+    std::vector<float> decode_range(const std::vector<float> & latent, int64_t first, int64_t end, const Stage & stage) const;
 
     const Gguf & m_;
     const Kernels & k_;
