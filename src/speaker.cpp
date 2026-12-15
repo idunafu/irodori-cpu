@@ -12,7 +12,7 @@ namespace irodori {
  * head, at the patch's index. The input projection is scaled by 1/6, as the official encoder does.
  */
 
-SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Precision::F32) {
+SpeakerEncoder::SpeakerEncoder(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::Once) {
     dim_ = (int64_t) m_.u64("irodori-tts.speaker.dim");
     heads_ = (int64_t) m_.u64("irodori-tts.speaker.num_heads");
     layers_ = (int64_t) m_.u64("irodori-tts.speaker.num_layers");

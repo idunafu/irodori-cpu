@@ -15,6 +15,13 @@ namespace irodori::avx512 {
 constexpr int64_t kCols = 32;
 constexpr int64_t kCols8 = 48;
 
+// One Q8_0 block of 32 inputs across a 32-column output tile, transposed so 16 adjacent outputs load contiguously.
+struct Q8Panel {
+    uint16_t d[kCols];
+    int8_t q[kQ8Block][kCols];
+};
+static_assert(sizeof(Q8Panel) == 1088, "a Q8Panel is 17 cache lines");
+
 inline int64_t tiles(int64_t out) { return (out + kCols - 1) / kCols; }
 inline int64_t tiles8(int64_t out) { return (out + kCols8 - 1) / kCols8; }
 inline int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }

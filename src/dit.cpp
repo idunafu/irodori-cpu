@@ -36,7 +36,7 @@ const char * const kSectionWeights[] = {"text", "text", "speaker", "speaker", "c
 
 }  // namespace
 
-Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, kernels.precision) {
+Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, Linears::Use::EachStep) {
     const std::string flow = m_.str("irodori-tts.flow");
     if (flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
     meanflow_ = flow == "meanflow";

@@ -131,7 +131,8 @@ struct Input {
 inline int64_t row_bytes(const Packed & w) {
     switch (w.format) {
         case Format::F32: return w.in * 4;
-        case Format::F16: return w.in * 4;  // its input is float32
+        case Format::F16:
+        case Format::Q8_0: return w.in * 4;  // its input is float32
         case Format::BF16: return even(w.in) * 2;
         case Format::Int8: return blocks(w.in) * kBlock;
     }

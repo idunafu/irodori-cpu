@@ -23,7 +23,9 @@ enum class Precision { F32, BF16, Int8 };
 const char * precision_name(Precision p);
 Precision parse_precision(const std::string & name);
 
-enum class Format { F32, F16, BF16, Int8 };
+// Q8_0 keeps once-per-sentence Q8_0 linear weights compact (transposed blocks on AVX-512, in-place on plain) and
+// dequantizes d * q directly in float32 on the fly.
+enum class Format { F32, F16, BF16, Int8, Q8_0 };
 
 /** The format the weight of a file's `type` is packed in at precision `p`; f32 keeps a Q8_0 weight in half precision. */
 Format format_for(Precision p, DType type, const std::string & name);

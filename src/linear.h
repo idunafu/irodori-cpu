@@ -13,7 +13,9 @@ namespace irodori {
 /** A model's linear layers, each packed once for the kernels at their precision and applied to rows of activations. */
 class Linears {
 public:
-    Linears(const Gguf & model, const Kernels & kernels, Precision precision) : m_(model), k_(kernels), precision_(precision) {}
+    enum class Use { Once, EachStep };
+
+    Linears(const Gguf & model, const Kernels & kernels, Use use) : m_(model), k_(kernels), use_(use) {}
 
     /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
     void add(const std::string & weight, const std::string & bias = "");
@@ -45,7 +47,7 @@ private:
 
     const Gguf & m_;
     const Kernels & k_;
-    Precision precision_;
+    Use use_;
     std::map<std::string, Layer> layers_;
     std::map<std::string, std::vector<float>> norms_;
 };

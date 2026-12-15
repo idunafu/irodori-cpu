@@ -200,6 +200,56 @@ int main() {
         }
         if (p == Precision::F32) ok = check_dit_ops(fast, plain) && ok;
         if (p == Precision::F32) ok = check_attention(fast, plain) && ok;
+        if (p == Precision::F32) {
+            // Compact Format::Q8_0 linear layers: full tiles, tail tiles, out=1 (run_rows_out1), R=1, R=4, R=12, and linear_group.
+            struct Q8Shape {
+                const char * name;
+                int64_t in, out, t;
+            };
+            for (const Q8Shape & s : {Q8Shape{"q8 linear", 1280, 200, 37}, Q8Shape{"q8 tail", 96, 33, 13},
+                                      Q8Shape{"q8 out1", 96, 1, 19}, Q8Shape{"q8 r1", 768, 80, 1},
+                                      Q8Shape{"q8 r3", 768, 80, 3}, Q8Shape{"q8 r7", 768, 80, 7}}) {
+                Weight w = weight(DType::Q8_0, s.in, s.out, 1, g);
+                Packed a, b;
+                fast.pack(w.source, Format::Q8_0, a);
+                plain.pack(w.source, Format::Q8_0, b);
+                std::vector<float> x((size_t) (s.t * s.in)), bias((size_t) s.out);
+                for (float & v : x) v = unit(g);
+                for (float & v : bias) v = 0.1f * unit(g);
+                std::vector<float> ya((size_t) (s.t * s.out)), yb(ya.size());
+                fast.conv1d(x.data(), s.t, a, bias.data(), 1, ya.data());
+                plain.conv1d(x.data(), s.t, b, bias.data(), 1, yb.data());
+                const double d = snr(ya, yb);
+                const bool pass = d >= 100;
+                ok = ok && pass;
+                std::printf("q8_0  from Q8_0 %-14s %s SNR %s\n", s.name, pass ? "ok    " : "FAILED",
+                            std::isinf(d) ? "equal" : (std::to_string(d) + " dB").c_str());
+            }
+            const int64_t in = 96, t = 29, outs_dim[3] = {96, 65, 33};
+            std::vector<Weight> gw;
+            std::vector<Packed> gp(3);
+            std::vector<std::vector<float>> gb(3), gy_group(3), gy_sep(3);
+            LinearOut louts[3];
+            for (int i = 0; i < 3; i++) {
+                gw.push_back(weight(DType::Q8_0, in, outs_dim[i], 1, g));
+                fast.pack(gw.back().source, Format::Q8_0, gp[i]);
+                gb[i].resize((size_t) outs_dim[i]);
+                for (float & v : gb[i]) v = 0.1f * unit(g);
+                gy_group[i].resize((size_t) (t * outs_dim[i]));
+                gy_sep[i].resize((size_t) (t * outs_dim[i]));
+                louts[i] = {&gp[i], gb[i].data(), gy_group[i].data()};
+            }
+            std::vector<float> gx((size_t) (t * in));
+            for (float & v : gx) v = unit(g);
+            fast.linear_group(gx.data(), t, louts, 3, nullptr, nullptr);
+            bool same = true;
+            for (int i = 0; i < 3; i++) {
+                fast.conv1d(gx.data(), t, gp[i], gb[i].data(), 1, gy_sep[i].data());
+                same = same && std::equal(gy_group[i].begin(), gy_group[i].end(), gy_sep[i].begin());
+            }
+            ok = ok && same;
+            std::printf("q8_0  from Q8_0 linear_group 96 %s\n", same ? "ok     equal to separate calls" : "FAILED differs from separate calls");
+        }
         for (DType type : {DType::F32, DType::F16, DType::Q8_0}) {
             // in 96 and 1280 are whole blocks; 70 is not, as the speaker encoder's 1996 is not. 65 leaves an unpaired BF16
             // value, and 33 channels a single one in the last panel. out 80 leaves int8's last tile of 48 channels 32,

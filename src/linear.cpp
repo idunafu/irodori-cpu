@@ -29,7 +29,9 @@ void Linears::add(const std::string & weight, const std::string & bias) {
     l.out = w.ne[1];
     l.bias = bias.empty() ? std::vector<float>((size_t) l.out, 0.0f) : to_f32(m_.tensor(bias));
     if ((int64_t) l.bias.size() != l.out) throw std::runtime_error(bias + " does not fit " + weight);
-    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, weight), l.w);
+    const bool once = use_ == Use::Once;
+    const Format format = once && w.type == DType::Q8_0 ? Format::Q8_0 : format_for(once ? Precision::F32 : k_.precision, w.type, weight);
+    k_.pack({w.type, w.data, l.in, l.out, 1}, format, l.w);
     if (l.w.values != w.data) m_.release(w);
 }
 

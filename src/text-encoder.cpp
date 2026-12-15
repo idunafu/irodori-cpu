@@ -92,7 +92,7 @@ void attention(const std::vector<float> & q, const std::vector<float> & k, const
 }  // namespace
 
 TextEncoder::TextEncoder(const Gguf & model, const Kernels & kernels)
-    : m_(model), k_(kernels), tokenizer_(model), linears_(model, kernels, Precision::F32) {
+    : m_(model), k_(kernels), tokenizer_(model), linears_(model, kernels, Linears::Use::Once) {
     expect(m_, "irodori-tts.text.backbone", "modernbert");
     expect(m_, "irodori-tts.text.normalizer", "v5");
     hidden_ = (int64_t) m_.u64("irodori-tts.text.hidden_size");
@@ -155,7 +155,7 @@ const Linears & TextEncoder::linears(Condition c) const {
     // own file pages as it is packed. Packed at load, the worker peaked at 4.10 GiB on v5-Small-MF; packed so, 3.19
     // GiB, and 3.22 GiB on v5-Small with captions (2026-12-11).
     if (!captions_) {
-        captions_ = std::make_unique<Linears>(m_, k_, Precision::F32);
+        captions_ = std::make_unique<Linears>(m_, k_, Linears::Use::Once);
         add(*captions_, Condition::Caption);
     }
     return *captions_;

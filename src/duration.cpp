@@ -44,7 +44,7 @@ float softplus(float v) { return v > 20.0f ? v : std::log1p(std::exp(v)); }
 
 }  // namespace
 
-Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), linears_(model, kernels, Precision::F32) {
+Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), linears_(model, kernels, Linears::Use::Once) {
     if (m_.has("irodori-tts.duration.null_caption") && std::get<bool>(m_.values().at("irodori-tts.duration.null_caption"))) {
         throw std::runtime_error("the duration predictor has v4's null caption; only v5 is supported");
     }

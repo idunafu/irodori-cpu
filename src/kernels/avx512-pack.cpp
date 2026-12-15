@@ -240,11 +240,75 @@ float quantize_row(const float * v, int64_t n, int64_t padded, float m, int8_t *
     return m / 127.0f;
 }
 
+// Transpose 16 rows of 32 int8 values (one Q8_0 block per output channel) into dst[32][32] at column offset col_off.
+inline void transpose_u8_16x32(const Q8Block * src, int64_t nb, int64_t j, int8_t (*dst)[kCols], int64_t col_off) {
+    __m256i v[16], a[16], b[16], c[16];
+    for (int r = 0; r < 16; r++) v[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src[r * nb + j].q));
+    for (int r = 0; r < 16; r += 2) {
+        a[r] = _mm256_unpacklo_epi8(v[r], v[r + 1]);
+        a[r + 1] = _mm256_unpackhi_epi8(v[r], v[r + 1]);
+    }
+    for (int g = 0; g < 16; g += 4) {
+        for (int k = 0; k < 2; k++) {
+            b[g + 2 * k] = _mm256_unpacklo_epi16(a[g + k], a[g + k + 2]);
+            b[g + 2 * k + 1] = _mm256_unpackhi_epi16(a[g + k], a[g + k + 2]);
+        }
+    }
+    for (int g = 0; g < 16; g += 8) {
+        for (int k = 0; k < 4; k++) {
+            c[g + 2 * k] = _mm256_unpacklo_epi32(b[g + k], b[g + k + 4]);
+            c[g + 2 * k + 1] = _mm256_unpackhi_epi32(b[g + k], b[g + k + 4]);
+        }
+    }
+    for (int m = 0; m < 8; m++) {
+        const __m256i lo = _mm256_unpacklo_epi64(c[m], c[m + 8]);
+        const __m256i hi = _mm256_unpackhi_epi64(c[m], c[m + 8]);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m] + col_off), _mm256_castsi256_si128(lo));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 16] + col_off), _mm256_extracti128_si256(lo, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 1] + col_off), _mm256_castsi256_si128(hi));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst[2 * m + 17] + col_off), _mm256_extracti128_si256(hi, 1));
+    }
+}
+
+void pack_q8(const Source & w, Packed & p) {
+    if (w.type != DType::Q8_0 || w.k != 1 || w.in % kQ8Block != 0) throw std::logic_error("Format::Q8_0 requires a Q8_0 linear layer");
+    const int64_t ot = tiles(w.out), nb = w.in / kQ8Block;
+    const auto * src = static_cast<const Q8Block *>(w.data);
+    const size_t tile_bytes = (size_t) nb * sizeof(Q8Panel);
+    p.store.reset(new uint8_t[(size_t) ot * tile_bytes]);
+    parallel_for(ot, [&](int64_t tile) {
+        const int64_t first = tile * kCols, cols = std::min(kCols, w.out - first);
+        auto * dst = reinterpret_cast<Q8Panel *>(p.store.get() + (size_t) tile * tile_bytes);
+        if (cols < kCols) std::memset(dst, 0, tile_bytes);
+        // Process 16 output rows at a time so hardware prefetchers track 16 sequential streams instead of 32.
+        for (int64_t off = 0; off < cols; off += 16) {
+            const int64_t n = std::min<int64_t>(16, cols - off);
+            const Q8Block * rows = src + (first + off) * nb;
+            if (n == 16) {
+                for (int64_t j = 0; j < nb; j++) {
+                    for (int64_t o = 0; o < 16; o++) dst[j].d[off + o] = rows[o * nb + j].d;
+                    transpose_u8_16x32(rows, nb, j, dst[j].q, off);
+                }
+            } else {
+                for (int64_t j = 0; j < nb; j++) {
+                    for (int64_t o = 0; o < n; o++) {
+                        const Q8Block & b = rows[o * nb + j];
+                        dst[j].d[off + o] = b.d;
+                        for (int64_t i = 0; i < kQ8Block; i++) dst[j].q[i][off + o] = b.q[i];
+                    }
+                }
+            }
+        }
+    });
+    p.values = p.store.get();
+}
+
 }  // namespace
 
 /*
  * The layouts, so that a tile reads its weights in order, the channels past `out` zero:
  *   F32 and F16: [tap][tile][in][32];
+ *   Q8_0: [tile][in / 32] of Q8Panel (32 F16 scales then [32][32] int8 weights), k = 1 alone;
  *   BF16: [tap][tile][in / 2][32][2], an input pair per 32-bit lane as vdpbf16ps takes it, `in` made even;
  *   int8: [tap][tile][in / 4][48][4], four inputs per lane as vpdpbusd takes them, `in` padded with zeros to whole
  *   blocks, with a scale and -128 times the sum of the values for each [tap][tile][48].
@@ -254,6 +318,7 @@ void pack(const Source & w, Format format, Packed & p) {
     p.in = w.in;
     p.out = w.out;
     p.k = w.k;
+    if (format == Format::Q8_0) return pack_q8(w, p);
     const int64_t col_tile = format == Format::Int8 ? kCols8 : kCols;
     const int64_t ot = format == Format::Int8 ? tiles8(w.out) : tiles(w.out);
     const int64_t in = w.in, nb = blocks(in), in2 = even(in), padded = nb * kBlock;

@@ -46,10 +46,12 @@ void pack(const Source & w, Format format, Packed & p) {
     p.out = w.out;
     p.k = w.k;
     const int64_t rows = w.k * w.out;
-    if ((format == Format::F32 && w.type == DType::F32) || (format == Format::F16 && w.type == DType::F16)) {
+    if ((format == Format::F32 && w.type == DType::F32) || (format == Format::F16 && w.type == DType::F16) ||
+        (format == Format::Q8_0 && w.type == DType::Q8_0 && w.k == 1 && w.in % kQ8Block == 0)) {
         p.values = w.data;
         return;
     }
+    if (format == Format::Q8_0) throw std::logic_error("Format::Q8_0 requires a Q8_0 linear layer");
     if (format == Format::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
     std::vector<float> row((size_t) w.in);
     if (format == Format::F16 || format == Format::BF16) {
@@ -119,6 +121,10 @@ void product(const Packed & w, const Input & in, int64_t tap, const std::vector<
         const float * wr;
         if (w.format == Format::F32) {
             wr = static_cast<const float *>(w.values) + r * w.in;
+        } else if (w.format == Format::Q8_0) {
+            const Q8Block * b = static_cast<const Q8Block *>(w.values) + r * (w.in / kQ8Block);
+            for (int64_t i = 0; i < w.in; i++) row[(size_t) i] = half[b[i / kQ8Block].d] * b[i / kQ8Block].q[i % kQ8Block];
+            wr = row.data();
         } else {
             const uint16_t * h = static_cast<const uint16_t *>(w.values) + r * w.in;
             for (int64_t i = 0; i < w.in; i++) row[(size_t) i] = w.format == Format::F16 ? half[h[i]] : bf16_value(h[i]);

@@ -189,6 +189,47 @@ void run_int8_tile(const Product & p, int64_t r_begin, int64_t r_end, int64_t t,
     }
 }
 
+// On-the-fly Q8_0 dequantization in registers (no scratch tile expansion or F16 round-trip), specialized for R rows
+// so single-row (duration mod) and short-tail products avoid wasted FMAs.
+template <int R> void tile_q8(const Product & p, int64_t r0, int64_t nr, int64_t t) {
+    const Packed & w = *p.w;
+    const int64_t cols = std::min<int64_t>(kCols, w.out - t * kCols), nb = w.in / kQ8Block;
+    const __mmask16 m0 = lanes(cols), m1 = lanes(cols - 16);
+    const __m512 b0 = _mm512_maskz_loadu_ps(m0, p.bias + t * kCols), b1 = _mm512_maskz_loadu_ps(m1, p.bias + t * kCols + 16);
+    __m512 acc0[R], acc1[R];
+    UNROLL for (int rr = 0; rr < R; rr++) {
+        acc0[rr] = b0;
+        acc1[rr] = b1;
+    }
+    const float * xbase = static_cast<const float *>(p.terms[0].x);
+    const float * xr[R];
+    UNROLL for (int rr = 0; rr < R; rr++) xr[rr] = xbase + std::min(r0 + rr, p.rows - 1) * w.in;
+    const auto * panels = static_cast<const Q8Panel *>(w.values) + t * nb;
+    for (int64_t j = 0; j < nb; j++) {
+        const Q8Panel & panel = panels[j];
+        const __m512 s0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(panel.d)));
+        const __m512 s1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(panel.d + 16)));
+        const int64_t base = j * kQ8Block;
+        for (int64_t i = 0; i < kQ8Block; i++) {
+            const __m512 q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(panel.q[i]))));
+            const __m512 q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(panel.q[i] + 16))));
+            const __m512 w0 = _mm512_mul_ps(s0, q0);
+            const __m512 w1 = _mm512_mul_ps(s1, q1);
+            UNROLL for (int rr = 0; rr < R; rr++) {
+                const __m512 xv = _mm512_set1_ps(xr[rr][base + i]);
+                acc0[rr] = _mm512_fmadd_ps(xv, w0, acc0[rr]);
+                acc1[rr] = _mm512_fmadd_ps(xv, w1, acc1[rr]);
+            }
+        }
+    }
+    UNROLL for (int rr = 0; rr < R; rr++) {
+        if (rr >= nr) break;
+        float * yr = p.y + (r0 + rr - p.y_from) * p.y_stride + t * kCols;
+        _mm512_mask_storeu_ps(yr, m0, acc0[rr]);
+        _mm512_mask_storeu_ps(yr + 16, m1, acc1[rr]);
+    }
+}
+
 }  // namespace
 
 /** The tiles of p's output columns t_begin to t_end over rows r_begin to r_end. */
@@ -203,6 +244,18 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
         for (int64_t t = t_begin; t < t_end; t++) run_int8_tile(p, r_begin, r_end, t, zeros, zero_scale);
         return;
     }
+    if (f == Format::Q8_0) {
+        for (int64_t t = t_begin; t < t_end; t++) {
+            for (int64_t r = r_begin; r < r_end; r += kRows) {
+                const int64_t nr = std::min(kRows, r_end - r);
+                if (nr == 1) tile_q8<1>(p, r, 1, t);
+                else if (nr <= 4) tile_q8<4>(p, r, nr, t);
+                else if (nr <= 8) tile_q8<8>(p, r, nr, t);
+                else tile_q8<kRows>(p, r, nr, t);
+            }
+        }
+        return;
+    }
     for (int64_t t = t_begin; t < t_end; t++) {
         for (int64_t r = r_begin; r < r_end; r += kRows) {
             const int64_t nr = std::min(kRows, r_end - r);
@@ -210,7 +263,8 @@ void run_rows(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin
                 case Format::F32: tile<Format::F32>(p, r, nr, t, zeros); break;
                 case Format::F16: tile<Format::F16>(p, r, nr, t, zeros); break;
                 case Format::BF16: tile<Format::BF16>(p, r, nr, t, zeros); break;
-                case Format::Int8: break;
+                case Format::Int8:
+                case Format::Q8_0: break;
             }
         }
     }
