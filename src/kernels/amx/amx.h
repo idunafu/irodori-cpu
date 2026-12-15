@@ -2,7 +2,7 @@
 
 #include <immintrin.h>
 
-#include "avx512.h"
+#include "../avx512.h"
 #include "kernels.h"
 #include "numeric.h"
 

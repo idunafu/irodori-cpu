@@ -44,7 +44,7 @@ Muse. Earlier versions of the model are not read.
   format and the grouped linear layers, `src/kernels/avx512-codec.cpp` the codec's fused residual units and its
   single-channel conv_out, `src/kernels/avx512-products.h` what the two share, `src/kernels/avx512-pack.cpp` the
   packing of their weights and `src/kernels/avx512.cpp` the rest (the attention, the DiT's norms and RoPE, tanh);
-  `src/kernels/amx-products.cpp` and `src/kernels/amx-pack.cpp` the Linux x86-64 AMX-INT8 and AMX-BF16 products and
+  `src/kernels/amx/` (`products.cpp` and `pack.cpp`) the Linux x86-64 AMX-INT8 and AMX-BF16 products and
   packing (delegating F32, F16, element-wise work and attention to AVX-512);
   `src/kernels/dispatch.cpp` the choice of a set for the CPU and the
   precision. `src/numeric.h`: the rounding to half precision and BF16 and the int8 quantization that every set shares,
@@ -724,8 +724,8 @@ changes their commits name (ba113c8 to 95bc220, then 32c26e6). On the developmen
 ### AMX-INT8 and AMX-BF16 on Xeon w5-3423
 
 On Linux x86-64 CPUs with `amx_tile` and `amx_int8` / `amx_bf16` (and `AVX-512F/BW/VL` + `VNNI` / `BF16`),
-`select_kernels` requests `XFEATURE_XTILEDATA` via `arch_prctl` and selects the AMX backend (`amx-pack.cpp`,
-`amx-products.cpp`) for `--precision int8` and `bf16`, falling back to AVX-512 with a message if the OS denies
+`select_kernels` requests `XFEATURE_XTILEDATA` via `arch_prctl` and selects the AMX backend (`src/kernels/amx/`: `pack.cpp`,
+`products.cpp`) for `--precision int8` and `bf16`, falling back to AVX-512 with a message if the OS denies
 permission. `tdpbssd` multiplies signed int8 directly (no `+128` offset or `w.sums`), and `tdpbf16ps` accumulates all
 convolution taps in float32 tile registers before one store. Grouped DiT projections (`linear_group`) share the rounded
 input and fused AVX-512 modulation (signed int8 padded to 64 bytes for AMX) in one dispatch.

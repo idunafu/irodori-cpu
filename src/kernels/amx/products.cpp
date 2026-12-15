@@ -1,4 +1,4 @@
-// AMX matrix products (tdpbssd for int8, tdpbf16ps for BF16) over weights packed by amx-pack.cpp.
+// AMX matrix products (tdpbssd for int8, tdpbf16ps for BF16) over weights packed by pack.cpp.
 // F32 and F16 weights (used by the text, caption and speaker encoders and the duration predictor) delegate to AVX-512.
 
 #include <immintrin.h>
