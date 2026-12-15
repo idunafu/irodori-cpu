@@ -41,40 +41,66 @@ double shortest_decimal(float v) {
 
 }  // namespace
 
-Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit) {
-    default_steps_ = (int) m.u64("irodori-tts.sampler.default_steps");
-    if (dit.meanflow()) return;
+SamplerConfig read_sampler_config(const Gguf & m) {
+    SamplerConfig cfg;
+    const std::string flow = m.str("irodori-tts.flow");
+    if (flow != "meanflow" && flow != "rf_velocity") {
+        throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
+    }
+    cfg.meanflow = flow == "meanflow";
+    cfg.default_steps = (int) m.u64("irodori-tts.sampler.default_steps");
+    if (cfg.meanflow) return cfg;
     const std::string p = "irodori-tts.sampler.";
     auto f32 = [&](const std::string & key) { return (float) m.f64(key); };
-    guidance_.text = f32(p + "cfg_text");
-    guidance_.speaker = f32(p + "cfg_speaker");
-    guidance_.min_t = shortest_decimal(f32(p + "cfg_min_t"));
-    guidance_.max_t = shortest_decimal(f32(p + "cfg_max_t"));
+    cfg.guidance.text = f32(p + "cfg_text");
+    cfg.guidance.speaker = f32(p + "cfg_speaker");
+    cfg.guidance.min_t = shortest_decimal(f32(p + "cfg_min_t"));
+    cfg.guidance.max_t = shortest_decimal(f32(p + "cfg_max_t"));
     if (m.boolean("irodori-tts.caption_condition")) {
-        guidance_.caption = f32(p + "cfg_caption");
-        guidance_.caption_min_t = shortest_decimal(f32(p + "cfg_min_t_caption"));
+        cfg.guidance.caption = f32(p + "cfg_caption");
+        cfg.guidance.caption_min_t = shortest_decimal(f32(p + "cfg_min_t_caption"));
     }
     if (m.boolean("irodori-tts.style_condition")) {
-        guidance_.style = f32(p + "cfg_style");
-        guidance_.style_min_t = shortest_decimal(f32(p + "cfg_min_t_style"));
+        cfg.guidance.style = f32(p + "cfg_style");
+        cfg.guidance.style_min_t = shortest_decimal(f32(p + "cfg_min_t_style"));
     }
     if (m.boolean("irodori-tts.text.tags")) {
-        guidance_.tag = f32(p + "cfg_tag");
-        guidance_.tag_min_t = shortest_decimal(f32(p + "cfg_min_t_tag"));
+        cfg.guidance.tag = f32(p + "cfg_tag");
+        cfg.guidance.tag_min_t = shortest_decimal(f32(p + "cfg_min_t_tag"));
     }
-    guidance_.speaker_kv_min_t = f32(p + "speaker_kv_min_t");
-    guidance_.speaker_kv_layers = (int) m.u64("irodori-tts.dit.num_layers");
+    cfg.guidance.speaker_kv_min_t = f32(p + "speaker_kv_min_t");
+    cfg.guidance.speaker_kv_layers = (int) m.u64("irodori-tts.dit.num_layers");
+    return cfg;
 }
 
-Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
+std::vector<float> sampler_schedule(bool meanflow, int steps, float sway) {
+    if (meanflow) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
+    // Sway Sampling (F5-TTS) as the runtime bends the linear schedule, in float32; RF then starts just short of pure noise.
+    std::vector<float> t = linspace(0.0f, 1.0f, (int64_t) steps + 1);
+    // Python's 0.5 * math.pi, which torch rounds to float32 to multiply a float32 tensor.
+    const float half_pi = (float) 1.5707963267948966;
+    for (float & u : t) {
+        const float bend = std::cos(half_pi * u) + u - 1.0f;
+        u = std::min(1.0f, std::max(0.0f, u + sway * bend));
+        u = (1.0f - u) * 0.999f;
+    }
+    return t;
+}
+
+Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit), config_(read_sampler_config(m)) {}
+
+Guidance Sampler::check(const Guidance & g, int steps, Present present) const { return check(config_, g, steps, present); }
+
+Guidance Sampler::check(const SamplerConfig & cfg, const Guidance & g, int steps, Present present) {
+    const Guidance & defaults = cfg.guidance;
     struct Idle {
         bool present, set;
         const char * option, * what;
     };
-    for (const Idle & i : {Idle{present.caption, g.caption != guidance_.caption && g.caption != 0, "cfg_scale_voice_caption", "a voice caption"},
-                           Idle{present.caption, g.caption_min_t != guidance_.caption_min_t, "cfg_min_t_voice_caption", "a voice caption"},
-                           Idle{present.style, g.style != guidance_.style && g.style != 0, "cfg_scale_instructions", "instructions"},
-                           Idle{present.style, g.style_min_t != guidance_.style_min_t, "cfg_min_t_instructions", "instructions"}}) {
+    for (const Idle & i : {Idle{present.caption, g.caption != defaults.caption && g.caption != 0, "cfg_scale_voice_caption", "a voice caption"},
+                           Idle{present.caption, g.caption_min_t != defaults.caption_min_t, "cfg_min_t_voice_caption", "a voice caption"},
+                           Idle{present.style, g.style != defaults.style && g.style != 0, "cfg_scale_instructions", "instructions"},
+                           Idle{present.style, g.style_min_t != defaults.style_min_t, "cfg_min_t_instructions", "instructions"}}) {
         if (!i.present && i.set) {
             throw RequestError("invalid_argument",
                                std::string("a request without ") + i.what + " has nothing for " + i.option + " to guide by, so it has no effect; leave it out",
@@ -83,19 +109,19 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
     }
     if (!present.reference) {
         // Without a reference the runtime turns the speaker's guidance off and ignores what would steer it.
-        const char * idle = g.speaker != guidance_.speaker && g.speaker != 0 ? "cfg_scale_speaker"
-                            : g.speaker_noise                                 ? "speaker_uncond_mode"
-                            : g.speaker_kv_scale != 1                         ? "speaker_kv_scale"
-                                                                              : nullptr;
+        const char * idle = g.speaker != defaults.speaker && g.speaker != 0 ? "cfg_scale_speaker"
+                            : g.speaker_noise                               ? "speaker_uncond_mode"
+                            : g.speaker_kv_scale != 1                       ? "speaker_kv_scale"
+                                                                            : nullptr;
         if (idle) {
             throw RequestError("invalid_argument",
                                std::string("a request without a reference has no speaker condition, so ") + idle + " has no effect; leave it out", idle);
         }
     }
     if (g.speaker_kv_scale == 1) {
-        const char * idle = g.speaker_kv_min_t != guidance_.speaker_kv_min_t    ? "speaker_kv_min_t"
-                            : g.speaker_kv_layers != guidance_.speaker_kv_layers ? "speaker_kv_max_layers"
-                                                                                 : nullptr;
+        const char * idle = g.speaker_kv_min_t != defaults.speaker_kv_min_t    ? "speaker_kv_min_t"
+                            : g.speaker_kv_layers != defaults.speaker_kv_layers ? "speaker_kv_max_layers"
+                                                                                : nullptr;
         if (idle) {
             throw RequestError("invalid_argument", std::string("with speaker_kv_scale at 1 nothing is scaled, so ") + idle + " has no effect; leave it out",
                                idle);
@@ -136,11 +162,11 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
     if (run.text <= 0 && !speaker && run.caption <= 0 && run.style <= 0 && !(present.tags && run.tag > 0)) {
         // Without a scale above 0 for a condition the request has, the runtime runs no guidance and ignores how it
         // would have run.
-        const char * idle = g.mode != guidance_.mode     ? "cfg_guidance_mode"
-                            : g.min_t != guidance_.min_t ? "cfg_min_t"
-                            : g.max_t != guidance_.max_t ? "cfg_max_t"
-                            : g.speaker_noise            ? "speaker_uncond_mode"
-                                                         : nullptr;
+        const char * idle = g.mode != defaults.mode     ? "cfg_guidance_mode"
+                            : g.min_t != defaults.min_t ? "cfg_min_t"
+                            : g.max_t != defaults.max_t ? "cfg_max_t"
+                            : g.speaker_noise           ? "speaker_uncond_mode"
+                                                        : nullptr;
         if (idle) {
             throw RequestError("invalid_argument",
                                std::string("with no scale above 0 for a condition of the request no guidance runs, so ") + idle + " has no effect; leave it out",
@@ -153,7 +179,7 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
                            "0; leave it out or give a cfg_scale_speaker",
                            "speaker_uncond_mode");
     }
-    const std::vector<float> t = schedule(steps, g.sway);
+    const std::vector<float> t = sampler_schedule(cfg.meanflow, steps, g.sway);
     for (size_t i = 0; i + 1 < t.size(); i++) {
         if (!(t[i] > t[i + 1])) {
             throw RequestError("out_of_range",
@@ -165,19 +191,7 @@ Guidance Sampler::check(const Guidance & g, int steps, Present present) const {
     return run;
 }
 
-std::vector<float> Sampler::schedule(int steps, float sway) const {
-    if (dit_.meanflow()) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
-    // Sway Sampling (F5-TTS) as the runtime bends the linear schedule, in float32; RF then starts just short of pure noise.
-    std::vector<float> t = linspace(0.0f, 1.0f, (int64_t) steps + 1);
-    // Python's 0.5 * math.pi, which torch rounds to float32 to multiply a float32 tensor.
-    const float half_pi = (float) 1.5707963267948966;
-    for (float & u : t) {
-        const float bend = std::cos(half_pi * u) + u - 1.0f;
-        u = std::min(1.0f, std::max(0.0f, u + sway * bend));
-        u = (1.0f - u) * 0.999f;
-    }
-    return t;
-}
+std::vector<float> Sampler::schedule(int steps, float sway) const { return sampler_schedule(dit_.meanflow(), steps, sway); }
 
 bool Sampler::tags_guided(const Guidance & g) {
     const float text = std::max(0.0f, g.text);

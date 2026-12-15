@@ -22,6 +22,14 @@ struct LengthOptions {
     bool fixed() const { return seconds > 0; }
 };
 
+/** Length bounds read from GGUF metadata alone, for up-front validation without loading Duration weights. */
+struct LengthLimits {
+    double min_seconds = 0, max_seconds = 0, min_speed = 0, max_speed = 0;
+};
+
+LengthLimits read_length_limits(const Gguf & model);
+void check_length_options(const LengthLimits & limits, const LengthOptions & options);
+
 /** The latent's frames, and the samples its audio is cut to before the cut where the latent goes flat. */
 struct Length {
     int frames = 0;
@@ -81,7 +89,7 @@ private:
     int64_t layers_;
     float eps_, max_log_rate_ = 0;
     int sample_rate_, hop_, min_frames_, max_frames_;
-    double min_seconds_, max_seconds_, min_speed_, max_speed_;
+    LengthLimits limits_;
 };
 
 }  // namespace irodori

@@ -24,7 +24,7 @@ enum class Condition { Text, Caption, Style };
  */
 class TextEncoder {
 public:
-    TextEncoder(const Gguf & model, const Kernels & kernels);
+    TextEncoder(const Gguf & model, const Kernels & kernels, bool streaming = false);
 
     /** The ids of `text` normalized, <s> first; throws when it normalizes to nothing or is longer than max_tokens(). */
     std::vector<int32_t> tokens(const std::string & text) const;
@@ -48,6 +48,8 @@ private:
     static const char * projector(Condition c);
     /** Adds the layers of the backbone of `c` and of the projectors on it. */
     void add(Linears & linears, Condition c) const;
+    void add_layer(Linears & linears, Condition c, int64_t layer) const;
+    void add_projector(Linears & linears, Condition c) const;
     const Linears & linears(Condition c) const;
     void layer_norm(std::vector<float> & x, int64_t rows, const std::vector<float> & w) const;
     void rms_scaled(std::vector<float> & x, int64_t rows, const std::vector<float> & w) const;
@@ -55,7 +57,8 @@ private:
     const Gguf & m_;
     const Kernels & k_;
     Tokenizer tokenizer_;
-    Linears linears_;                           // the text's
+    bool streaming_ = false;
+    Linears linears_;                           // the text's (empty in streaming mode)
     mutable std::unique_ptr<Linears> captions_;  // the captions', on first use
     int64_t hidden_, heads_, layers_, dim_, max_tokens_, window_;
     float eps_, norm_eps_, theta_global_, theta_local_;

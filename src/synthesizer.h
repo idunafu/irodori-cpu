@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "codec.h"
@@ -49,6 +52,9 @@ struct Request {
     std::vector<float> noise, speaker_draw;
 };
 
+/** Configures glibc malloc arenas/trimming for low-memory mode; call before spawning worker threads. */
+void configure_low_memory_allocator();
+
 /**
  * Irodori-TTS v5-Small or v5-Small-MF from a text to its 48 kHz samples, in one pass: the text, caption and style
  * conditions, the predicted or fixed length, the sampler, the tail cut and the codec, which decodes only up to its
@@ -56,13 +62,13 @@ struct Request {
  */
 class Synthesizer {
 public:
-    Synthesizer(const Gguf & model, const Kernels & kernels);
+    Synthesizer(const Gguf & model, const Kernels & kernels, bool low_memory = false);
 
     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
     Voice load_voice(const std::string & path) const;
     Voice voice_from_latent(const std::vector<float> & latent) const;
     /** Frees the speaker encoder once all voices are loaded; a later latent voice reloads it on demand. */
-    void release_speaker_encoder() { speaker_.reset(); }
+    void release_speaker_encoder();
 
     struct Result {
         std::vector<float> samples;
@@ -78,24 +84,41 @@ public:
     /** Frees persistent decoder/DiT work buffers and per-thread kernel scratch, and returns free heap pages to the OS. */
     void release_buffers();
 
-    int sample_rate() const { return codec_.sample_rate(); }
-    bool meanflow() const { return dit_.meanflow(); }
+    bool low_memory() const { return low_memory_; }
+    int sample_rate() const { return sample_rate_; }
+    bool meanflow() const { return sampler_config_.meanflow; }
     bool has_caption() const { return text_.has(Condition::Caption); }
     bool has_style() const { return text_.has(Condition::Style); }
     bool has_tags() const { return tags_; }
-    const Guidance & default_guidance() const { return sampler_.guidance(); }
+    const Guidance & default_guidance() const { return sampler_config_.guidance; }
     const TailCut & default_tail() const { return tail_; }
-    int default_steps() const { return sampler_.default_steps(); }
+    int default_steps() const { return sampler_config_.default_steps; }
 
 private:
+    struct CachedCondition {
+        std::vector<float> state;
+        int64_t tokens = 0;
+    };
+    struct ConditionCache {
+        std::map<std::string, CachedCondition> entries;
+        std::deque<std::string> order;
+        const CachedCondition * find(const std::string & key) const;
+        void put(const std::string & key, CachedCondition value);
+    };
+
     const Gguf & m_;
     const Kernels & k_;
+    bool low_memory_ = false;
     TextEncoder text_;
     mutable std::optional<SpeakerEncoder> speaker_;
-    Duration duration_;
-    Dit dit_;
-    Sampler sampler_;
-    Codec codec_;
+    std::optional<Duration> duration_;
+    std::optional<Dit> dit_;
+    std::optional<Sampler> sampler_;
+    std::optional<Codec> codec_;
+    SamplerConfig sampler_config_;
+    LengthLimits length_limits_;
+    int sample_rate_ = 0, codec_hop_ = 0;
+    ConditionCache caption_cache_, style_cache_;
     TailCut tail_;
     std::string caption_prefix_, style_prefix_;
     int64_t caption_max_tokens_ = 0, style_max_tokens_ = 0, speaker_dim_ = 0;

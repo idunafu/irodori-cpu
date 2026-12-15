@@ -44,6 +44,39 @@ float softplus(float v) { return v > 20.0f ? v : std::log1p(std::exp(v)); }
 
 }  // namespace
 
+LengthLimits read_length_limits(const Gguf & m) {
+    return {(float) m.f64("irodori-tts.length.min_seconds"), (float) m.f64("irodori-tts.length.max_seconds"),
+            (float) m.f64("irodori-tts.length.min_speed"), (float) m.f64("irodori-tts.length.max_speed")};
+}
+
+void check_length_options(const LengthLimits & l, const LengthOptions & o) {
+    if (!(o.speed >= l.min_speed && o.speed <= l.max_speed)) {
+        throw RequestError("out_of_range", "the speed is " + number(o.speed) + "; Irodori-TTS takes a speed from " + number(l.min_speed) + " to " +
+                                               number(l.max_speed) + ", 1 being its own rate",
+                           "speed");
+    }
+    if (!(o.duration_scale > 0 && std::isfinite(o.duration_scale))) {
+        throw RequestError("out_of_range", "the duration scale is " + number(o.duration_scale) + "; give a factor above 0, 1 for the predicted length",
+                           "duration_scale");
+    }
+    if (o.seconds == 0) return;
+    if (!(o.seconds >= l.min_seconds && o.seconds <= l.max_seconds)) {
+        throw RequestError("out_of_range", "the length is " + number(o.seconds) + " s; Irodori-TTS speaks from " + number(l.min_seconds) + " to " +
+                                               number(l.max_seconds) + " s",
+                           "seconds");
+    }
+    if (o.duration_scale != 1) {
+        throw RequestError("invalid_argument",
+                           "a request fixes the length in seconds or scales the predicted one, not both; leave out seconds or the duration scale", "seconds");
+    }
+    const double seconds = o.seconds / o.speed;
+    if (!(seconds >= l.min_seconds && seconds <= l.max_seconds)) {
+        throw RequestError("out_of_range", "a length of " + number(seconds) + " s (seconds divided by speed) is outside the " + number(l.min_seconds) +
+                                               " to " + number(l.max_seconds) + " s that Irodori-TTS speaks; ask for a length within them",
+                           "seconds");
+    }
+}
+
 Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), linears_(model, kernels, Linears::Use::Once) {
     if (m_.has("irodori-tts.duration.null_caption") && std::get<bool>(m_.values().at("irodori-tts.duration.null_caption"))) {
         throw std::runtime_error("the duration predictor has v4's null caption; only v5 is supported");
@@ -61,12 +94,9 @@ Duration::Duration(const Gguf & model, const Kernels & kernels) : m_(model), lin
     }
     sample_rate_ = (int) m_.u64("speech.sample_rate");
     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
-    min_seconds_ = (float) m_.f64("irodori-tts.length.min_seconds");
-    max_seconds_ = (float) m_.f64("irodori-tts.length.max_seconds");
-    min_speed_ = (float) m_.f64("irodori-tts.length.min_speed");
-    max_speed_ = (float) m_.f64("irodori-tts.length.max_speed");
-    min_frames_ = std::max(1, (int) std::ceil(min_seconds_ * sample_rate_ / (double) hop_));
-    max_frames_ = std::max(1, (int) std::floor(max_seconds_ * sample_rate_ / (double) hop_));
+    limits_ = read_length_limits(m_);
+    min_frames_ = std::max(1, (int) std::ceil(limits_.min_seconds * sample_rate_ / (double) hop_));
+    max_frames_ = std::max(1, (int) std::floor(limits_.max_seconds * sample_rate_ / (double) hop_));
 
     linears_.add("duration.in_proj.weight", "duration.in_proj.bias");
     linears_.add("duration.out_proj.weight", "duration.out_proj.bias");
@@ -244,33 +274,7 @@ float Duration::sum(const std::vector<float> & frames) {
     return total;
 }
 
-void Duration::check(const LengthOptions & o) const {
-    if (!(o.speed >= min_speed_ && o.speed <= max_speed_)) {
-        throw RequestError("out_of_range", "the speed is " + number(o.speed) + "; Irodori-TTS takes a speed from " + number(min_speed_) + " to " +
-                                               number(max_speed_) + ", 1 being its own rate",
-                           "speed");
-    }
-    if (!(o.duration_scale > 0 && std::isfinite(o.duration_scale))) {
-        throw RequestError("out_of_range", "the duration scale is " + number(o.duration_scale) + "; give a factor above 0, 1 for the predicted length",
-                           "duration_scale");
-    }
-    if (o.seconds == 0) return;
-    if (!(o.seconds >= min_seconds_ && o.seconds <= max_seconds_)) {
-        throw RequestError("out_of_range", "the length is " + number(o.seconds) + " s; Irodori-TTS speaks from " + number(min_seconds_) + " to " +
-                                               number(max_seconds_) + " s",
-                           "seconds");
-    }
-    if (o.duration_scale != 1) {
-        throw RequestError("invalid_argument",
-                           "a request fixes the length in seconds or scales the predicted one, not both; leave out seconds or the duration scale", "seconds");
-    }
-    const double seconds = o.seconds / o.speed;
-    if (!(seconds >= min_seconds_ && seconds <= max_seconds_)) {
-        throw RequestError("out_of_range", "a length of " + number(seconds) + " s (seconds divided by speed) is outside the " + number(min_seconds_) +
-                                               " to " + number(max_seconds_) + " s that Irodori-TTS speaks; ask for a length within them",
-                           "seconds");
-    }
-}
+void Duration::check(const LengthOptions & o) const { check_length_options(limits_, o); }
 
 Length Duration::length(const LengthOptions & o, float predicted_sum) const {
     check(o);
@@ -287,7 +291,7 @@ Length Duration::length(const LengthOptions & o, float predicted_sum) const {
     if (frames > max_frames_ && std::nearbyint(predicted) > max_frames_) {
         throw RequestError("out_of_range", "the text's speech is predicted to last " + number(predicted * seconds_per_frame) + " s" +
                                                (own_rate ? "" : ", " + number(frames * seconds_per_frame) + " s at the speed and duration scale given") +
-                                               ", and Irodori-TTS speaks at most " + number(max_seconds_) +
+                                               ", and Irodori-TTS speaks at most " + number(limits_.max_seconds) +
                                                " s in a request; split the text into shorter ones, such as its sentences",
                            "text");
     }
@@ -297,8 +301,8 @@ Length Duration::length(const LengthOptions & o, float predicted_sum) const {
     }
     if (!(frames >= min_frames_ && frames <= max_frames_)) {
         throw RequestError("out_of_range", "the predicted length of " + number(predicted * seconds_per_frame) + " s, times the duration scale and over " +
-                                               "the speed, is " + number(frames * seconds_per_frame) + " s, outside the " + number(min_seconds_) +
-                                               " to " + number(max_seconds_) + " s that Irodori-TTS speaks; ask for a length within them",
+                                               "the speed, is " + number(frames * seconds_per_frame) + " s, outside the " + number(limits_.min_seconds) +
+                                               " to " + number(limits_.max_seconds) + " s that Irodori-TTS speaks; ask for a length within them",
                            o.duration_scale != 1 ? "duration_scale" : "speed");
     }
     return {(int) frames, (int64_t) frames * hop_};

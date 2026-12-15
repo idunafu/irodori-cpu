@@ -91,8 +91,8 @@ void attention(const std::vector<float> & q, const std::vector<float> & k, const
 
 }  // namespace
 
-TextEncoder::TextEncoder(const Gguf & model, const Kernels & kernels)
-    : m_(model), k_(kernels), tokenizer_(model), linears_(model, kernels, Linears::Use::Once) {
+TextEncoder::TextEncoder(const Gguf & model, const Kernels & kernels, bool streaming)
+    : m_(model), k_(kernels), tokenizer_(model), streaming_(streaming), linears_(model, kernels, Linears::Use::Once) {
     expect(m_, "irodori-tts.text.backbone", "modernbert");
     expect(m_, "irodori-tts.text.normalizer", "v5");
     hidden_ = (int64_t) m_.u64("irodori-tts.text.hidden_size");
@@ -125,27 +125,34 @@ TextEncoder::TextEncoder(const Gguf & model, const Kernels & kernels)
         const Tensor & proj = m_.tensor(p + "proj.weight");
         if (proj.ne.size() != 2 || proj.ne[1] != dim_) throw std::runtime_error(p + "proj does not give irodori-tts.text.dim channels");
     }
-    add(linears_, Condition::Text);
+    if (!streaming_) add(linears_, Condition::Text);
+}
+
+void TextEncoder::add_layer(Linears & linears, Condition c, int64_t l) const {
+    const std::string backbone = c == Condition::Text ? "text." : "caption.";
+    const std::string b = backbone + "blk." + std::to_string(l) + ".";
+    if (l > 0) linears.add_norm(b + "attn_norm");
+    for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_out", "ffn_act", "ffn_gate", "ffn_down"}) linears.add(b + w);
+    linears.add_norm(b + "ffn_norm");
+}
+
+void TextEncoder::add_projector(Linears & linears, Condition c) const {
+    const std::string p = projector(c);
+    linears.add_norm(p + "proj.res_norm");
+    linears.add_norm(p + "norm");
+    linears.add(p + "proj.weight", p + "proj.bias");
+    linears.add(p + "proj.res_up.weight", p + "proj.res_up.bias");
+    linears.add(p + "proj.res_down.weight", p + "proj.res_down.bias");
 }
 
 void TextEncoder::add(Linears & linears, Condition c) const {
     const std::string backbone = c == Condition::Text ? "text." : "caption.";
     linears.add_norm(backbone + "embd_norm");
-    for (int64_t l = 0; l < layers_; l++) {
-        const std::string b = backbone + "blk." + std::to_string(l) + ".";
-        if (l > 0) linears.add_norm(b + "attn_norm");
-        for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_out", "ffn_act", "ffn_gate", "ffn_down"}) linears.add(b + w);
-        linears.add_norm(b + "ffn_norm");
-    }
+    for (int64_t l = 0; l < layers_; l++) add_layer(linears, c, l);
     linears.add_norm(backbone + "final_norm");
     for (const Condition d : {Condition::Text, Condition::Caption, Condition::Style}) {
         if (!has_[(int) d] || (d == Condition::Text) != (c == Condition::Text)) continue;
-        const std::string p = projector(d);
-        linears.add_norm(p + "proj.res_norm");
-        linears.add_norm(p + "norm");
-        linears.add(p + "proj.weight", p + "proj.bias");
-        linears.add(p + "proj.res_up.weight", p + "proj.res_up.bias");
-        linears.add(p + "proj.res_down.weight", p + "proj.res_down.bias");
+        add_projector(linears, d);
     }
 }
 
@@ -202,7 +209,11 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
     const int64_t n = (int64_t) ids.size(), head_dim = hidden_ / heads_;
     if (n == 0) throw std::logic_error("the text encoder takes at least one id");
     const std::string backbone = condition == Condition::Text ? "text." : "caption.", p = projector(condition);
-    const Linears & layers = linears(condition);
+    const Linears * resident = streaming_ ? nullptr : &linears(condition);
+    auto norm_vec = [&](const std::string & name) -> std::vector<float> {
+        if (resident) return resident->norm(name);
+        return to_f32(m_.tensor(name));
+    };
     const Tensor & embd = m_.tensor(backbone + "embd");
     // The rows are read only where they fault (read_rows_only), so they are asked for all at once first.
     const size_t row_bytes = embd.bytes / (size_t) embd.ne[1];
@@ -222,7 +233,7 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
             for (int64_t i = 0; i < hidden_; i++) xt[i] = f16_to_f32(row[i]);
         }
     }
-    layer_norm(x, n, layers.norm(backbone + "embd_norm"));
+    layer_norm(x, n, norm_vec(backbone + "embd_norm"));
     if (hidden) hidden(0, x);
 
     std::vector<float> cos_global, sin_global, cos_local, sin_local;
@@ -230,6 +241,12 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
     rope_table(n, head_dim, theta_local_, cos_local, sin_local);
     std::vector<float> y(x.size());
     for (int64_t l = 0; l < layers_; l++) {
+        std::unique_ptr<Linears> streamed;
+        if (streaming_) {
+            streamed = std::make_unique<Linears>(m_, k_, Linears::Use::Once);
+            add_layer(*streamed, condition, l);
+        }
+        const Linears & layers = streaming_ ? *streamed : *resident;
         const std::string b = backbone + "blk." + std::to_string(l) + ".";
         const bool global = global_[(size_t) l] != 0;
         std::vector<float> h = x;
@@ -251,18 +268,24 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
         for (size_t i = 0; i < x.size(); i++) x[i] += d[i];
         if (hidden && l + 1 < layers_) hidden((int) l + 1, x);
     }
-    layer_norm(x, n, layers.norm(backbone + "final_norm"));
+    layer_norm(x, n, norm_vec(backbone + "final_norm"));
     if (hidden) hidden((int) layers_, x);
 
     // The projector: proj(x) + res_down(silu(res_up(rms(x) * res_norm))), then rms * norm.
-    std::vector<float> out = layers.apply(p + "proj.weight", x, n);
+    std::unique_ptr<Linears> streamed_proj;
+    if (streaming_) {
+        streamed_proj = std::make_unique<Linears>(m_, k_, Linears::Use::Once);
+        add_projector(*streamed_proj, condition);
+    }
+    const Linears & proj_layers = streaming_ ? *streamed_proj : *resident;
+    std::vector<float> out = proj_layers.apply(p + "proj.weight", x, n);
     std::vector<float> r = x;
-    rms_scaled(r, n, layers.norm(p + "proj.res_norm"));
-    r = layers.apply(p + "proj.res_up.weight", r, n);
+    rms_scaled(r, n, proj_layers.norm(p + "proj.res_norm"));
+    r = proj_layers.apply(p + "proj.res_up.weight", r, n);
     for (float & e : r) e = silu(e);
-    r = layers.apply(p + "proj.res_down.weight", r, n);
+    r = proj_layers.apply(p + "proj.res_down.weight", r, n);
     for (size_t i = 0; i < out.size(); i++) out[i] += r[i];
-    rms_scaled(out, n, layers.norm(p + "norm"));
+    rms_scaled(out, n, proj_layers.norm(p + "norm"));
     return out;
 }
 

@@ -1,7 +1,7 @@
 // The commands worker and say.
 //
-//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--idle-release-seconds N] [--threads N] [--precision f32|bf16|int8] [request options]
-//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--threads N] [--precision P] [request options]
+//   irodori-cpu worker MODEL [--add-voice NAME=FILE]... [--idle-release-seconds N] [--low-memory] [--threads N] [--precision f32|bf16|int8] [request options]
+//   irodori-cpu say MODEL --text TEXT -o OUT.wav [--voice FILE|none] [--low-memory] [--threads N] [--precision P] [request options]
 //
 // The worker reads JSON Lines on stdin and answers on stdout as speech.cpp's `speech worker` does for synthesis: a
 // `ready` line, then for each {"type":"synthesize","id","text","voice",...options} its `chunk` lines (base64 of 16-bit
@@ -16,6 +16,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -54,6 +55,7 @@ struct CommandLine {
     std::vector<std::pair<std::string, std::string>> flags;  // option name, its text ("" for a boolean alone)
     int threads = 0;
     int idle_seconds = 0;  // 0 disables idle buffer release (opt-in)
+    bool low_memory = false;
     Precision precision = Precision::F32;
 };
 
@@ -86,6 +88,14 @@ CommandLine parse(int argc, char ** argv) {
             if (parsed.ec != std::errc{} || parsed.ptr != end || o.idle_seconds < 0 ||
                 o.idle_seconds > std::numeric_limits<int>::max() / 1000) {
                 throw RequestError("invalid_argument", "--idle-release-seconds needs an integer from 0 to 2147483", "idle_release_seconds");
+            }
+        } else if (a == "--low-memory") {
+            if (has_inline) {
+                if (inline_value == "1" || inline_value == "true") o.low_memory = true;
+                else if (inline_value == "0" || inline_value == "false") o.low_memory = false;
+                else throw RequestError("invalid_argument", "--low-memory takes true or false", "low_memory");
+            } else {
+                o.low_memory = true;
             }
         } else if (a == "--threads") {
             o.threads = std::stoi(value());
@@ -266,13 +276,18 @@ int say_command(const CommandLine & o, Synthesizer & synth, const Options & opti
 int serve(int argc, char ** argv) {
     const std::string command = argv[1];
     try {
-        const CommandLine o = parse(argc, argv);
+        CommandLine o = parse(argc, argv);
+        if (!o.low_memory) {
+            if (const char * mode = std::getenv("IRODORI_MEMORY_MODE"); mode && std::strcmp(mode, "low") == 0) o.low_memory = true;
+        }
+        if (o.low_memory) configure_low_memory_allocator();
         if (o.threads > 0) set_threads(o.threads);
         const char * why = nullptr;
         const Kernels kernels = select_kernels(o.precision, &why);
-        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads\n", kernels.name, why, precision_name(kernels.precision), threads());
+        std::fprintf(stderr, "kernels: %s (%s), %s, %d threads%s\n", kernels.name, why, precision_name(kernels.precision), threads(),
+                     o.low_memory ? ", low-memory" : "");
         const Gguf model(model_file(o.model));
-        Synthesizer synth(model, kernels);
+        Synthesizer synth(model, kernels, o.low_memory);
         const Options options(model, synth);
         return command == "worker" ? worker(o, synth, options, model) : say_command(o, synth, options);
     } catch (const std::exception & e) {

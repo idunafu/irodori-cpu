@@ -38,6 +38,16 @@ struct Guidance {
     int speaker_kv_layers = 0;
 };
 
+/** Sampler defaults read from GGUF metadata alone, without loading DiT weights. */
+struct SamplerConfig {
+    bool meanflow = false;
+    int default_steps = 0;
+    Guidance guidance;
+};
+
+SamplerConfig read_sampler_config(const Gguf & model);
+std::vector<float> sampler_schedule(bool meanflow, int steps, float sway = 0);
+
 /**
  * The official samplers. A MeanFlow model takes `steps` equal steps from time 1 to 0, each told its interval. An RF
  * model takes Euler steps from 0.999 to 0 on a schedule that Sway Sampling may bend and, while t is in the request's
@@ -47,8 +57,8 @@ class Sampler {
 public:
     Sampler(Dit & dit, const Gguf & model);
 
-    const Guidance & guidance() const { return guidance_; }
-    int default_steps() const { return default_steps_; }
+    const Guidance & guidance() const { return config_.guidance; }
+    int default_steps() const { return config_.default_steps; }
 
     struct Present {
         bool reference = true, caption = false, style = false, tags = false;
@@ -60,6 +70,7 @@ public:
      * refuses it. Returns the guidance as the runtime runs it, without a scale of a condition the request lacks.
      */
     Guidance check(const Guidance & g, int steps, Present present) const;
+    static Guidance check(const SamplerConfig & cfg, const Guidance & g, int steps, Present present);
 
     /** The times the sampler visits, steps + 1 of them, computed in float32 as torch computes them. */
     std::vector<float> schedule(int steps, float sway = 0) const;
@@ -90,8 +101,7 @@ private:
     static float tag_coefficient(const Guidance & g, float t);
 
     Dit & dit_;
-    int default_steps_;
-    Guidance guidance_;
+    SamplerConfig config_;
 };
 
 /** speech.cpp's draw of noise for a seed: mt19937_64, then Box-Muller in double precision. */
