@@ -216,7 +216,9 @@ int serve(int argc, char ** argv) {
         const CommandLine o = parse(argc, argv);
         if (o.threads > 0) set_threads(o.threads);
         const char * why = nullptr;
-        const Kernels kernels = select_kernels(o.precision, &why);
+        const char * forced = std::getenv("IRODORI_KERNELS");
+        const Kernels kernels = (forced && forced[0] != '\0') ? select_kernels_by_name(forced, o.precision, &why)
+                                                              : select_kernels(o.precision, &why);
         std::fprintf(stderr, "kernels: %s (%s), %s, %d threads\n", kernels.name, why, precision_name(kernels.precision), threads());
         const Gguf model(model_file(o.model));
         Synthesizer synth(model, kernels);

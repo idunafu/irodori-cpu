@@ -20,7 +20,9 @@ int main(int argc, char ** argv) {
     }
     set_threads(n);
     const char * why = nullptr;
-    const Kernels k = select_kernels(Precision::F32, &why);
+    const char * forced = std::getenv("IRODORI_KERNELS");
+    const Kernels k = (forced && forced[0] != '\0') ? select_kernels_by_name(forced, Precision::F32, &why)
+                                                    : select_kernels(Precision::F32, &why);
     std::fprintf(stderr, "kernels: %s (%s), f32, %d threads\n", k.name, why, threads());
     constexpr int heads = 20, dim = 64, width = heads * dim, repeats = 75;
     std::mt19937 g(0);
