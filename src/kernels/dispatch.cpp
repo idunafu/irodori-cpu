@@ -116,7 +116,7 @@ Fit avx2_fit(const Precisions & p, std::string & note) {
     }
     note = "AVX2/FMA/F16C";
     if (uses(p, Precision::BF16)) note += ", bf16 widened for FMA";
-    if (uses(p, Precision::Int8)) note += ", int8 with vpmaddubsw and vpmaddwd";
+    if (uses(p, Precision::Int8)) note += ", int8 with vpmovsxbw and vpmaddwd";
     return Fit::Runs;
 }
 

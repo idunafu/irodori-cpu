@@ -34,7 +34,8 @@ constexpr int64_t kGroupBlocks = 16;
 thread_local Scratch<float> t_spec_local, t_spec_scales, t_spec_y, t_spec_h, t_spec_a, t_spec_tmp;
 thread_local Scratch<uint8_t> t_spec_u8, t_spec_u8b;
 
-void store_rows(const Packed & w, const float * v, bool complex, int64_t c, uint8_t * r0, int64_t rb, float * scale) {
+void store_rows(const Packed & w, const float * v, bool complex, int64_t c, uint8_t * r0, int64_t rb, bool vnni,
+                float * scale) {
     uint8_t * r1 = r0 + rb;
     if (w.format == Format::F32) {
         float * f0 = reinterpret_cast<float *>(r0), * f1 = reinterpret_cast<float *>(r1);
@@ -50,7 +51,7 @@ void store_rows(const Packed & w, const float * v, bool complex, int64_t c, uint
     }
     if (w.format == Format::BF16) {
         uint16_t * b0 = reinterpret_cast<uint16_t *>(r0), * b1 = reinterpret_cast<uint16_t *>(r1);
-        round_row(w, v, b0, nullptr, nullptr);
+        round_row(w, v, b0, nullptr, vnni, nullptr);
         if (!complex) return;
         const __m128i sign = _mm_set1_epi16((short) 0x8000);
         for (int64_t i = 0; i < c; i += 8) {
@@ -62,25 +63,37 @@ void store_rows(const Packed & w, const float * v, bool complex, int64_t c, uint
         }
         return;
     }
-    round_row(w, v, nullptr, r0, scale);
+    round_row(w, v, nullptr, r0, vnni, scale);
     if (!complex) return;
     scale[1] = scale[0];
-    const __m128i zero16 = _mm_setzero_si128();
-    const __m256i zero32 = _mm256_setzero_si256();
-    int64_t i = 0;
-    for (; i + 32 <= c; i += 32) {
-        const __m256i re = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + i));
-        const __m256i im = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + c + i));
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(r1 + i), im);
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(r1 + c + i), re);
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(r0 + c + i), _mm256_sub_epi8(zero32, im));
+    if (vnni) {
+        const __m128i zero16 = _mm_setzero_si128();
+        const __m256i zero32 = _mm256_setzero_si256();
+        int64_t i = 0;
+        for (; i + 32 <= c; i += 32) {
+            const __m256i re = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + i));
+            const __m256i im = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + c + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(r1 + i), im);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(r1 + c + i), re);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(r0 + c + i), _mm256_sub_epi8(zero32, im));
+        }
+        for (; i + 16 <= c; i += 16) {
+            const __m128i re = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + i));
+            const __m128i im = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + c + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(r1 + i), im);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(r1 + c + i), re);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(r0 + c + i), _mm_sub_epi8(zero16, im));
+        }
+        return;
     }
-    for (; i + 16 <= c; i += 16) {
-        const __m128i re = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + i));
-        const __m128i im = _mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + c + i));
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(r1 + i), im);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(r1 + c + i), re);
-        _mm_storeu_si128(reinterpret_cast<__m128i *>(r0 + c + i), _mm_sub_epi8(zero16, im));
+    int16_t * s0 = reinterpret_cast<int16_t *>(r0), * s1 = reinterpret_cast<int16_t *>(r1);
+    const __m256i zero = _mm256_setzero_si256();
+    for (int64_t i = 0; i < c; i += 16) {
+        const __m256i re = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s0 + i));
+        const __m256i im = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s0 + c + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s1 + i), im);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s1 + c + i), re);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(s0 + c + i), _mm256_sub_epi16(zero, im));
     }
 }
 
@@ -94,7 +107,7 @@ void spectral_rows(const Products & products, const Packed * bins, int64_t c, in
         rows[b] = is_real(b) ? nb : 2 * nb;
         at_u8[b] = u8_bytes;
         at_rows[b] = total_rows;
-        u8_bytes += rows[b] * row_bytes(bins[b]);
+        u8_bytes += rows[b] * products.row_bytes(bins[b]);
         total_rows += rows[b];
     }
     float * local = t_spec_local.get(kBins * 2 * c);
@@ -124,9 +137,10 @@ void spectral_rows(const Products & products, const Packed * bins, int64_t c, in
             }
         }
         for (int b = 0; b < kBins; b++) {
-            const int64_t rb = row_bytes(bins[b]);
+            const int64_t rb = products.row_bytes(bins[b]);
             const int64_t at = is_real(b) ? j : 2 * j;
-            store_rows(bins[b], local + b * 2 * c, !is_real(b), c, u8 + at_u8[b] + at * rb, rb, scales + at_rows[b] + at);
+            store_rows(bins[b], local + b * 2 * c, !is_real(b), c, u8 + at_u8[b] + at * rb, rb, products.vnni,
+                       scales + at_rows[b] + at);
         }
     }
     const std::vector<float> zero_bias((size_t) c, 0.0f);
@@ -219,7 +233,7 @@ void Products::spectral_unit(float * x, int64_t t, const ResidualUnit & u) const
             if (rounds_input(w2)) {
                 snake_round_row(w2, h + r * c, u.snake2, tmp,
                                 w2.format == Format::BF16 ? reinterpret_cast<uint16_t *>(in + r * rb) : nullptr,
-                                w2.format == Format::Int8 ? in + r * rb : nullptr, scales + r);
+                                w2.format == Format::Int8 ? in + r * rb : nullptr, vnni, scales + r);
             } else {
                 snake_row(h + r * c, reinterpret_cast<float *>(in + r * rb), c, u.snake2);
             }

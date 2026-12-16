@@ -64,6 +64,7 @@ namespace {
 thread_local Scratch<float> t_unit_h, t_unit_x, t_unit_a, t_unit_scales;
 thread_local Scratch<uint16_t> t_unit_bf16;
 thread_local Scratch<uint8_t> t_unit_u8;
+thread_local Scratch<int16_t> t_unit_i16;
 
 void unit(const Products & products, const float * x, float * out, int64_t t, const ResidualUnit & u, const Input & in,
           const ResidualUnit * next, const Input & after) {
@@ -73,7 +74,7 @@ void unit(const Products & products, const float * x, float * out, int64_t t, co
     }
     const Product p1 = convolution(in, t, w1, u.bias1, u.dilation, nullptr);
     const int64_t c = w1.in, mid = w1.out, nb = blocks(mid);
-    const std::vector<uint8_t> zeros((size_t) std::max(row_bytes(w1), row_bytes(w2)), 0);
+    const std::vector<uint8_t> zeros((size_t) std::max(products.row_bytes(w1), products.row_bytes(w2)), 0);
     const float zero_scale = 0.0f;
     parallel_for((t + kChunk - 1) / kChunk, [&](int64_t chunk) {
         const int64_t r0 = chunk * kChunk, n = std::min(kChunk, t - r0);
@@ -93,18 +94,22 @@ void unit(const Products & products, const float * x, float * out, int64_t t, co
         products.run_rows(q1, r0, r0 + n, 0, products.output_tiles(w1), zeros.data(), &zero_scale);
 
         uint16_t * bf16 = w2.format == Format::BF16 ? t_unit_bf16.get(kChunk * even(mid)) : nullptr;
-        uint8_t * u8 = w2.format == Format::Int8 ? t_unit_u8.get(kChunk * nb * kBlock) : nullptr;
+        uint8_t * q8 = w2.format == Format::Int8
+                           ? (products.vnni ? t_unit_u8.get(kChunk * nb * kBlock)
+                                            : reinterpret_cast<uint8_t *>(t_unit_i16.get(kChunk * nb * kBlock)))
+                           : nullptr;
+        const int64_t q8_stride = nb * kBlock * (products.vnni ? 1 : 2);
         float * scales = w2.format == Format::Int8 ? t_unit_scales.get(kChunk) : nullptr;
         float * snaked = t_unit_x.get(rounds_input(w2) ? std::max(mid, c) : kChunk * std::max(mid, c));
         if (rounds_input(w2)) {
             for (int64_t i = 0; i < n; i++) {
                 snake_round_row(w2, q1.y + i * mid, u.snake2, snaked, bf16 ? bf16 + i * even(mid) : nullptr,
-                                u8 ? u8 + i * nb * kBlock : nullptr, scales ? scales + i : nullptr);
+                                q8 ? q8 + i * q8_stride : nullptr, products.vnni, scales ? scales + i : nullptr);
             }
         } else {
             for (int64_t i = 0; i < n; i++) snake_row(q1.y + i * mid, snaked + i * mid, mid, u.snake2);
         }
-        const void * x2 = bf16 ? (const void *) bf16 : u8 ? (const void *) u8 : (const void *) snaked;
+        const void * x2 = bf16 ? (const void *) bf16 : q8 ? (const void *) q8 : (const void *) snaked;
         float * a = t_unit_a.get(kChunk * c);
         Product q2{a, c, n, &w2, u.bias2, scales, {{x2, 0, 0, n, 0}}, 1};
         products.run_rows(q2, 0, n, 0, products.output_tiles(w2), zeros.data(), &zero_scale);
@@ -124,7 +129,7 @@ void unit(const Products & products, const float * x, float * out, int64_t t, co
         for (int64_t i = 0; i < n; i++) {
             add_snake_round_row(*next->conv1, xr + i * c, a + i * c, yr + i * c, next->snake1, snaked,
                                 after.bf16 ? after.bf16 + (r0 + i) * after.row : nullptr,
-                                after.u8 ? after.u8 + (r0 + i) * after.row : nullptr,
+                                after.q8 ? after.q8 + (r0 + i) * after.row : nullptr, products.vnni,
                                 after.scales ? after.scales + r0 + i : nullptr);
         }
     });
@@ -139,6 +144,7 @@ void release_codec_scratch() {
     t_unit_scales = {};
     t_unit_bf16 = {};
     t_unit_u8 = {};
+    t_unit_i16 = {};
 }
 
 float * Products::residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) const {
@@ -152,16 +158,16 @@ float * Products::residual_units(float * x, int64_t t, const ResidualUnit * us, 
     }
     if (!rounds_input(*us[0].conv1)) {
         for (int j = 0; j < n; j++) {
-            const Input in(*us[j].conv1, x, t);
+            const Input in(*us[j].conv1, x, t, vnni);
             unit(*this, x, work, t, us[j], in, nullptr, in);
             std::swap(x, work);
         }
         return x;
     }
-    Input in(*us[0].conv1, x, t, &us[0].snake1);
+    Input in(*us[0].conv1, x, t, vnni, &us[0].snake1);
     for (int j = 0; j < n; j++) {
         const ResidualUnit * next = j + 1 < n ? &us[j + 1] : nullptr;
-        const Input after = next ? Input(*next->conv1, t, (j + 1) % 2) : in;
+        const Input after = next ? Input(*next->conv1, t, (j + 1) % 2, vnni) : in;
         unit(*this, x, x, t, us[j], in, next, after);
         in = after;
     }

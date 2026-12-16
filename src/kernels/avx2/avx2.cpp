@@ -16,26 +16,24 @@ namespace irodori {
 
 namespace avx2 {
 
-namespace {
-
-// Undo the unsigned offset. With the sign of x on w, each pair is at most 2 * 127^2 = 32258, so vpmaddubsw never saturates.
-struct Signed {
-    static constexpr int rows = 4;
-    static constexpr bool offset = false;
-
-    static __m256i add(__m256i acc, __m256i u, __m256i w) {
-        const __m256i x = _mm256_xor_si256(u, _mm256_set1_epi8(-128));
-        const __m256i pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(w, x));
-        return _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, _mm256_set1_epi16(1)));
-    }
-};
-
-}  // namespace
-
 void run_avx2_int8(const Product & p, int64_t r_begin, int64_t r_end, int64_t t_begin, int64_t t_end, const void * zeros,
                    const float * zero_scale) {
-    if (p.w->out == 1 && p.y_stride == 1) return out1_int8<Signed>(p, r_begin, r_end, zeros, zero_scale);
-    for (int64_t t = t_begin; t < t_end; t++) run_int8_tile<Signed>(p, r_begin, r_end, t, zeros, zero_scale);
+    if (p.w->out == 1 && p.y_stride == 1) return out1_int8_pure(p, r_begin, r_end, zeros, zero_scale);
+    for (int64_t t = t_begin; t < t_end; t++) {
+        const int64_t cols = std::min<int64_t>(kCols8, p.w->out - t * kCols8);
+        if (p.n_terms <= 0 || r_begin >= r_end) continue;
+        const int64_t step = p.n_terms > 1 ? kChunk : (r_end - r_begin);
+        for (int64_t rb = r_begin; rb < r_end; rb += step) {
+            const int64_t re = std::min(r_end, rb + step);
+            if (cols > 8) {
+                tap_int8_cols_pure<2, true>(p, 0, rb, re, t, cols, zeros, zero_scale);
+                for (int j = 1; j < p.n_terms; j++) tap_int8_cols_pure<2, false>(p, j, rb, re, t, cols, zeros, zero_scale);
+            } else {
+                tap_int8_cols_pure<1, true>(p, 0, rb, re, t, cols, zeros, zero_scale);
+                for (int j = 1; j < p.n_terms; j++) tap_int8_cols_pure<1, false>(p, j, rb, re, t, cols, zeros, zero_scale);
+            }
+        }
+    }
 }
 
 void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha, const float * inv_alpha) {
@@ -377,7 +375,14 @@ template <const Products & P, auto Method, class Result, class... Args> Result b
 }
 
 template <const Products & P> Kernels family(const char * name) {
-    return {name, Precision::F32, pack,
+    auto pack_fn = P.vnni ?
+#if defined(IRODORI_HAVE_AVX_VNNI)
+        pack_vnni
+#else
+        pack
+#endif
+        : pack;
+    return {name, Precision::F32, pack_fn,
             bind<P, &Products::conv1d>, bind<P, &Products::conv1d_spectral>,
             bind<P, &Products::linear_group>, bind<P, &Products::conv_transpose>, snake,
             bind<P, &Products::snake_conv1d>, bind<P, &Products::snake_conv_transpose>,
@@ -385,9 +390,9 @@ template <const Products & P> Kernels family(const char * name) {
             qk_norm_rope, add_gated, release_scratch, avx2::attention_bf16};
 }
 
-constexpr Products base{run_avx2_int8};
+constexpr Products base{run_avx2_int8, false};
 #if defined(IRODORI_HAVE_AVX_VNNI)
-constexpr Products vnni{run_avx2_vnni};
+constexpr Products vnni{run_avx2_vnni, true};
 #endif
 
 }  // namespace

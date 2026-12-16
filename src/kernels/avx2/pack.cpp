@@ -311,10 +311,10 @@ void release_pack_scratch() {
  *   F32 and F16: [tap][tile][in][16];
  *   Q8_0: [tile][in / 32] of Q8Panel (16 F16 scales then [32][16] int8 weights), k = 1 alone;
  *   BF16: [tap][tile][in / 2][16][2], an input pair per 32-bit lane, `in` made even;
- *   int8: [tap][tile][in / 4][16][4], four inputs per 32-bit lane (shared by AVX-VNNI and pure AVX2),
- *         `in` padded with zeros to whole blocks, with a scale and -128 times the sum per output channel.
+ *   int8 (pure AVX2): [tap][tile][in / 2][16][2], two inputs per 16-bit pair for vpmovsxbw + vpmaddwd;
+ *   int8 (AVX-VNNI):  [tap][tile][in / 4][16][4], four inputs per 32-bit lane for vpdpbusd, plus sums = -128 * sum.
  */
-void pack(const Source & w, Format format, Packed & p) {
+void pack_impl(const Source & w, Format format, Packed & p, bool vnni) {
     p.format = format;
     p.in = w.in;
     p.out = w.out;
@@ -329,7 +329,8 @@ void pack(const Source & w, Format format, Packed & p) {
     p.store = allocate_pages<uint8_t>((size_t) (w.k * ot) * panel_bytes);
     if (format == Format::Int8) {
         p.scales.assign((size_t) (w.k * ot * col_tile), 0.0f);
-        p.sums.assign(p.scales.size(), 0);
+        if (vnni) p.sums.assign(p.scales.size(), 0);
+        else p.sums.clear();
     }
     parallel_for(w.k * ot, [&](int64_t job) {
         const int64_t tap = job / ot, tile = job % ot;
@@ -366,12 +367,23 @@ void pack(const Source & w, Format format, Packed & p) {
             int32_t sum = 0;
             const float scale = quantize_row(t_stage_row.data(), in, padded, m, t_stage_q.data() + o * padded, &sum);
             p.scales[(size_t) (job * col_tile + o)] = scale;
-            p.sums[(size_t) (job * col_tile + o)] = -128 * sum;
+            if (vnni) p.sums[(size_t) (job * col_tile + o)] = -128 * sum;
         }
-        transpose_u32_panel<kCols8>(reinterpret_cast<const uint32_t *>(t_stage_q.data()), padded / 4, cols, padded / 4,
-                                    reinterpret_cast<uint32_t *>(panel));
+        if (vnni) {
+            transpose_u32_panel<kCols8>(reinterpret_cast<const uint32_t *>(t_stage_q.data()), padded / 4, cols, padded / 4,
+                                        reinterpret_cast<uint32_t *>(panel));
+        } else {
+            transpose_u16_panel<kCols8>(reinterpret_cast<const uint16_t *>(t_stage_q.data()), padded / 2, cols, padded / 2,
+                                        reinterpret_cast<uint16_t *>(panel));
+        }
     });
     p.values = p.store.get();
 }
+
+void pack(const Source & w, Format format, Packed & p) { pack_impl(w, format, p, false); }
+
+#if defined(IRODORI_HAVE_AVX_VNNI)
+void pack_vnni(const Source & w, Format format, Packed & p) { pack_impl(w, format, p, true); }
+#endif
 
 }  // namespace irodori::avx2

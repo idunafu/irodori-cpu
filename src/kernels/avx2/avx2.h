@@ -21,8 +21,8 @@ namespace irodori::avx2 {
 // 16 output channels = 2 YMM vectors:
 //   - F32/F16/BF16/Q8_0: 6x16 (12 accumulators + 2 weight vectors + 1 input broadcast = 15/16 YMMs)
 //   - AVX-VNNI int8:     5x16 (10 accumulators + 2 weight vectors + 1 input broadcast = 13/16 YMMs, spill-free)
-//   - Pure AVX2 int8:    4x16 (8 accumulators + 2 weight vectors + sign/abs/const temps = 15/16 YMMs, spill-free)
-// kChunk = 60 is divisible by 6, 5 and 4, and keeps a chunk of intermediate codec activations in L2.
+//   - Pure AVX2 int8:    5x16 vpmovsxbw + vpmaddwd on int16 inputs (10 acc + 2 w + 2 x + 2 prod = 16/16 YMMs, spill-free)
+// kChunk = 60 is divisible by 6 and 5, and keeps a chunk of intermediate codec activations in L2.
 constexpr int64_t kCols = 16;
 constexpr int64_t kCols8 = 16;
 constexpr int64_t kRows = 6;
@@ -42,6 +42,9 @@ inline int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }
 inline int64_t even(int64_t in) { return (in + 1) / 2 * 2; }
 
 void pack(const Source & w, Format format, Packed & p);
+#if defined(IRODORI_HAVE_AVX_VNNI)
+void pack_vnni(const Source & w, Format format, Packed & p);
+#endif
 void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha, const float * inv_alpha);
 void rms_norm_modulate(const float * x, int64_t rows, int64_t dim, float eps, const float * shift, const float * scale, float * y);
 void release_products_scratch();
@@ -141,7 +144,7 @@ inline __m256 dot_bf16(__m256 acc, __m256i a, __m256i b) {
     return _mm256_fmadd_ps(low(a), low(b), _mm256_fmadd_ps(high(a), high(b), acc));
 }
 
-// Quantize float32 row into unsigned bytes (q + 128), padded with 0x80 (q = 0) up to `padded`.
+// Quantize float32 row into unsigned bytes (q + 128) for AVX-VNNI, padded with 0x80 (q = 0) up to `padded`.
 inline void quantize_u8(const float * src, int64_t in, int64_t padded, float m, uint8_t * u8) {
     const __m256 inverse = _mm256_set1_ps(m > 0 ? 127.0f / m : 0.0f);
     const __m256i zero = _mm256_setzero_si256();
@@ -163,12 +166,36 @@ inline void quantize_u8(const float * src, int64_t in, int64_t padded, float m, 
     if (padded > i) std::memset(u8 + i, 0x80, (size_t) (padded - i));
 }
 
+// Quantize float32 row into signed int16 (values in [-127, 127]) for pure-AVX2 vpmaddwd, padded with 0 up to `padded`.
+inline void quantize_i16(const float * src, int64_t in, int64_t padded, float m, int16_t * dst) {
+    const __m256 inverse = _mm256_set1_ps(m > 0 ? 127.0f / m : 0.0f);
+    const __m256i zero = _mm256_setzero_si256();
+    int64_t i = 0;
+    for (; i + 16 <= in; i += 16) {
+        const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i), inverse));
+        const __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 8), inverse));
+        const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), p16);
+    }
+    for (; i < in; i += 8) {
+        const __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(load_ps_tail(src + i, in - i), inverse));
+        const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q, zero), 0xD8);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), _mm256_castsi256_si128(p16));
+    }
+    if (padded > i) std::memset(dst + i, 0, (size_t) (padded - i) * sizeof(int16_t));
+}
+
+inline void quantize_int8_row(const float * src, int64_t in, int64_t padded, float m, void * dst, bool vnni) {
+    if (vnni) quantize_u8(src, in, padded, m, static_cast<uint8_t *>(dst));
+    else quantize_i16(src, in, padded, m, static_cast<int16_t *>(dst));
+}
+
 /**
  * A row of a product's input in the weight's format, by the same rounding as numeric.h's, so that the plain kernels
- * multiply the same values: BF16 pairs into bf16[even(in)], or int8 offset to unsigned into u8, padded with 0x80 to
- * whole blocks, and its scale into *scale.
+ * multiply the same values: BF16 pairs into bf16[even(in)], or int8 into q8 (u8 offset by 128 for AVX-VNNI, or signed
+ * int16 for pure-AVX2 vpmaddwd), padded to whole blocks, and its scale into *scale.
  */
-inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8_t * u8, float * scale) {
+inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, void * q8, bool vnni, float * scale) {
     const int64_t in = w.in;
     if (w.format == Format::BF16) {
         int64_t i = 0;
@@ -187,7 +214,7 @@ inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8
     }
     for (; i < in; i += 8) most0 = _mm256_max_ps(most0, abs_ps(load_ps_tail(xr + i, in - i)));
     const float m = hmax_ps(_mm256_max_ps(most0, most1));
-    quantize_u8(xr, in, blocks(in) * kBlock, m, u8);
+    quantize_int8_row(xr, in, blocks(in) * kBlock, m, q8, vnni);
     *scale = m / 127.0f;
 }
 
@@ -196,7 +223,7 @@ inline void round_row(const Packed & w, const float * xr, uint16_t * bf16, uint8
  * buffer `tmp` [in] while finding max(|y|). Matches rms_norm_modulate() followed by round_row() to the bit.
  */
 inline void round_modulated_row(const Packed & w, const float * xr, const RmsModulate & mod, float * tmp,
-                                uint16_t * bf16, uint8_t * u8, float * scale) {
+                                uint16_t * bf16, void * q8, bool vnni, float * scale) {
     const int64_t in = w.in;
     const __m256 norm = _mm256_set1_ps(rms_scale(xr, in, mod.eps));
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -244,7 +271,7 @@ inline void round_modulated_row(const Packed & w, const float * xr, const RmsMod
         most0 = _mm256_max_ps(most0, abs_ps(yv));
     }
     const float m = hmax_ps(_mm256_max_ps(most0, most1));
-    quantize_u8(tmp, in, blocks(in) * kBlock, m, u8);
+    quantize_int8_row(tmp, in, blocks(in) * kBlock, m, q8, vnni);
     *scale = m / 127.0f;
 }
 
@@ -287,7 +314,7 @@ inline void snake_row(const float * x, float * y, int64_t c, const Snake & s) {
 
 template <bool Add>
 inline void snake_round(const Packed & w, const float * xr, const float * a, float * yr, const Snake & s, float * tmp,
-                        uint16_t * bf16, uint8_t * u8, float * scale) {
+                        uint16_t * bf16, void * q8, bool vnni, float * scale) {
     const int64_t in = w.in;
     auto source_full = [&](int64_t i) {
         if constexpr (!Add) return _mm256_loadu_ps(xr + i);
@@ -347,19 +374,19 @@ inline void snake_round(const Packed & w, const float * xr, const float * a, flo
         most0 = _mm256_max_ps(most0, abs_ps(y));
     }
     const float m = hmax_ps(_mm256_max_ps(most0, most1));
-    quantize_u8(tmp, in, blocks(in) * kBlock, m, u8);
+    quantize_int8_row(tmp, in, blocks(in) * kBlock, m, q8, vnni);
     *scale = m / 127.0f;
 }
 
-inline void snake_round_row(const Packed & w, const float * xr, const Snake & s, float * tmp, uint16_t * bf16, uint8_t * u8,
-                            float * scale) {
-    snake_round<false>(w, xr, nullptr, nullptr, s, tmp, bf16, u8, scale);
+inline void snake_round_row(const Packed & w, const float * xr, const Snake & s, float * tmp, uint16_t * bf16, void * q8,
+                            bool vnni, float * scale) {
+    snake_round<false>(w, xr, nullptr, nullptr, s, tmp, bf16, q8, vnni, scale);
 }
 
 /** yr = xr + a, and the next unit's input rounded from the snake of yr. */
 inline void add_snake_round_row(const Packed & w, const float * xr, const float * a, float * yr, const Snake & s, float * tmp,
-                                uint16_t * bf16, uint8_t * u8, float * scale) {
-    snake_round<true>(w, xr, a, yr, s, tmp, bf16, u8, scale);
+                                uint16_t * bf16, void * q8, bool vnni, float * scale) {
+    snake_round<true>(w, xr, a, yr, s, tmp, bf16, q8, vnni, scale);
 }
 
 }  // namespace irodori::avx2

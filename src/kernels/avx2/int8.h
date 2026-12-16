@@ -172,4 +172,149 @@ void out1_int8(const Product & p, int64_t r_begin, int64_t r_end, const void * z
     }
 }
 
+// Pure-AVX2 int8 via vpmovsxbw + vpmaddwd on signed int16 inputs ([-127, 127]) and [tap][tile][padded/2][16][2]
+// weights. 5x16 keeps all 10 accumulators in YMM registers with zero spills and never saturates even at +/-127.
+template <int C, bool FirstTap>
+void tap_int8_cols_pure(const Product & p, int j, int64_t r_begin, int64_t r_end, int64_t t, int64_t cols,
+                        const void * zeros, const float * zero_scale) {
+    constexpr int64_t kRowsPure = 5;
+    const Packed & w = *p.w;
+    const int64_t ot = tiles8(w.out), padded = blocks(w.in) * kBlock, bytes = padded * 2;
+    const Term & term = p.terms[j];
+    const size_t at = (size_t) (term.tap * ot + t);
+    const int8_t * wp = static_cast<const int8_t *>(w.values) + at * (size_t) padded * kCols8;
+
+    int64_t rem[C];
+    __m256 bias[C], cv[C];
+    IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+        rem[c] = std::min<int64_t>(8, cols - c * 8);
+        if constexpr (FirstTap) bias[c] = load_ps_tail(p.bias + t * kCols8 + c * 8, rem[c]);
+        cv[c] = _mm256_loadu_ps(w.scales.data() + at * kCols8 + c * 8);
+    }
+
+    for (int64_t r0 = r_begin; r0 < r_end; r0 += kRowsPure) {
+        const int64_t nr = std::min<int64_t>(kRowsPure, r_end - r0);
+        __m256i iv[kRowsPure][C];
+        IRODORI_AVX2_UNROLL for (int rr = 0; rr < kRowsPure; rr++) {
+            IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) iv[rr][c] = _mm256_setzero_si256();
+        }
+        const float * xs[kRowsPure];
+        if (nr == kRowsPure && r0 >= term.lo && r0 + kRowsPure <= term.hi) {
+            const int64_t first = r0 + term.offset;
+            const int16_t * xb = static_cast<const int16_t *>(term.x) + first * padded;
+            IRODORI_AVX2_UNROLL for (int rr = 0; rr < kRowsPure; rr++) xs[rr] = p.x_scales + first + rr;
+            for (int64_t k = 0; k < padded; k += 2) {
+                const int8_t * wk = wp + k * kCols8;
+                __m256i wv[C];
+                IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+                    wv[c] = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wk + c * 16)));
+                }
+                IRODORI_AVX2_UNROLL for (int rr = 0; rr < kRowsPure; rr++) {
+                    int32_t pair;
+                    std::memcpy(&pair, xb + rr * padded + k, 4);
+                    const __m256i x2 = _mm256_set1_epi32(pair);
+                    IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+                        iv[rr][c] = _mm256_add_epi32(iv[rr][c], _mm256_madd_epi16(x2, wv[c]));
+                    }
+                }
+            }
+        } else {
+            const uint8_t * xr[kRowsPure];
+            term_rows<kRowsPure>(term, r0, nr, bytes, zeros, xr, p.x_scales, zero_scale, xs);
+            for (int64_t k = 0; k < padded; k += 2) {
+                const int8_t * wk = wp + k * kCols8;
+                __m256i wv[C];
+                IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+                    wv[c] = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wk + c * 16)));
+                }
+                IRODORI_AVX2_UNROLL for (int rr = 0; rr < kRowsPure; rr++) {
+                    int32_t pair;
+                    std::memcpy(&pair, xr[rr] + k * 2, 4);
+                    const __m256i x2 = _mm256_set1_epi32(pair);
+                    IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+                        iv[rr][c] = _mm256_add_epi32(iv[rr][c], _mm256_madd_epi16(x2, wv[c]));
+                    }
+                }
+            }
+        }
+        IRODORI_AVX2_UNROLL for (int rr = 0; rr < kRowsPure; rr++) {
+            if (rr >= nr) break;
+            const __m256 scale = _mm256_set1_ps(*xs[rr]);
+            float * yr = p.y + (r0 + rr - p.y_from) * p.y_stride + t * kCols8;
+            IRODORI_AVX2_UNROLL for (int c = 0; c < C; c++) {
+                const __m256 base = FirstTap ? bias[c] : load_ps_tail(yr + c * 8, rem[c]);
+                store_ps_tail(yr + c * 8, rem[c],
+                              _mm256_fmadd_ps(_mm256_cvtepi32_ps(iv[rr][c]), _mm256_mul_ps(cv[c], scale), base));
+            }
+        }
+    }
+}
+
+inline void out1_int8_pure(const Product & p, int64_t r_begin, int64_t r_end, const void * zeros, const float * zero_scale) {
+    const Packed & w = *p.w;
+    const float bias0 = p.bias[0];
+    const int64_t ot = tiles8(w.out), padded = blocks(w.in) * kBlock, bytes = padded * 2;
+    const size_t flat_size = (size_t) p.n_terms * (size_t) padded;
+    alignas(32) int16_t w_stack[8 * 128];
+    std::vector<int16_t> w_heap;
+    int16_t * w_flat = w_stack;
+    if (flat_size > 8 * 128) {
+        w_heap.resize(flat_size);
+        w_flat = w_heap.data();
+    }
+    float w_scale[8];
+    for (int j = 0; j < p.n_terms; j++) {
+        const size_t at = (size_t) (p.terms[j].tap * ot);
+        const int8_t * wp = static_cast<const int8_t *>(w.values) + at * (size_t) padded * kCols8;
+        int16_t * dst = w_flat + (size_t) j * (size_t) padded;
+        for (int64_t k = 0; k < padded; k += 2) {
+            dst[k] = wp[k * kCols8];
+            dst[k + 1] = wp[k * kCols8 + 1];
+        }
+        w_scale[j] = w.scales[at * kCols8];
+    }
+    for (int64_t r = r_begin; r < r_end; r += 8) {
+        const int64_t nr = std::min<int64_t>(8, r_end - r);
+        __m256 acc = _mm256_set1_ps(bias0);
+        for (int j = 0; j < p.n_terms; j++) {
+            const Term & term = p.terms[j];
+            const int16_t * wf = w_flat + (size_t) j * (size_t) padded;
+            __m256i iv[8];
+            IRODORI_AVX2_UNROLL for (int rr = 0; rr < 8; rr++) iv[rr] = _mm256_setzero_si256();
+            __m256 xsc;
+            if (nr == 8 && r >= term.lo && r + 8 <= term.hi) {
+                const int64_t first = r + term.offset;
+                const int16_t * xb = static_cast<const int16_t *>(term.x) + first * padded;
+                xsc = _mm256_loadu_ps(p.x_scales + first);
+                for (int64_t k = 0; k < padded; k += 16) {
+                    const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wf + k));
+                    IRODORI_AVX2_UNROLL for (int rr = 0; rr < 8; rr++) {
+                        iv[rr] = _mm256_add_epi32(
+                            iv[rr], _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xb + rr * padded + k)), wv));
+                    }
+                }
+            } else {
+                const uint8_t * xr[8];
+                const float * xs[8];
+                term_rows<8>(term, r, nr, bytes, zeros, xr, p.x_scales, zero_scale, xs);
+                alignas(32) float sv[8];
+                IRODORI_AVX2_UNROLL for (int rr = 0; rr < 8; rr++) sv[rr] = *xs[rr];
+                xsc = _mm256_load_ps(sv);
+                for (int64_t k = 0; k < padded; k += 16) {
+                    const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wf + k));
+                    IRODORI_AVX2_UNROLL for (int rr = 0; rr < 8; rr++) {
+                        iv[rr] = _mm256_add_epi32(
+                            iv[rr], _mm256_madd_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xr[rr] + k * 2)), wv));
+                    }
+                }
+            }
+            const __m128i lo = hsum4_epi32(iv[0], iv[1], iv[2], iv[3]);
+            const __m128i hi = hsum4_epi32(iv[4], iv[5], iv[6], iv[7]);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_set_m128i(hi, lo)),
+                                  _mm256_mul_ps(_mm256_set1_ps(w_scale[j]), xsc), acc);
+        }
+        store_ps_tail(p.y + r - p.y_from, nr, acc);
+    }
+}
+
 }  // namespace irodori::avx2

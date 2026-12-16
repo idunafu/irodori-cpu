@@ -51,6 +51,7 @@ private:
 // Two sets so the codec's residual units can round the next unit's input while reading their own.
 extern thread_local Scratch<uint16_t> t_bf16[2];
 extern thread_local Scratch<uint8_t> t_u8[2];
+extern thread_local Scratch<int16_t> t_i16[2];
 extern thread_local Scratch<float> t_scales[2];
 extern thread_local Scratch<float> t_pre_row;
 
@@ -58,28 +59,36 @@ inline bool rounds_input(const Packed & w) { return w.format == Format::BF16 || 
 
 struct Input {
     uint16_t * bf16 = nullptr;
-    uint8_t * u8 = nullptr;
+    uint8_t * q8 = nullptr;  // byte pointer to uint8_t rows (vnni) or int16_t rows (pure AVX2)
     float * scales = nullptr;
     const void * x = nullptr;
-    int64_t row = 0;
+    int64_t row = 0;         // elements per row (bf16) or bytes per row (q8)
+    bool vnni = false;
 
-    Input(const Packed & w, int64_t t, int set) {
+    Input(const Packed & w, int64_t t, int set, bool use_vnni) : vnni(use_vnni) {
         if (w.format == Format::BF16) {
             row = even(w.in);
             bf16 = t_bf16[set].get(t * row);
             x = bf16;
         } else {
-            row = blocks(w.in) * kBlock;
-            u8 = t_u8[set].get(t * row);
+            const int64_t padded = blocks(w.in) * kBlock;
+            if (use_vnni) {
+                row = padded;
+                q8 = t_u8[set].get(t * padded);
+            } else {
+                row = padded * 2;
+                q8 = reinterpret_cast<uint8_t *>(t_i16[set].get(t * padded));
+            }
             scales = t_scales[set].get(t);
-            x = u8;
+            x = q8;
         }
     }
 
-    Input(const Packed & w, const float * x_in, int64_t t, const Snake * pre = nullptr, const RmsModulate * mod = nullptr)
-        : x(x_in) {
+    Input(const Packed & w, const float * x_in, int64_t t, bool use_vnni, const Snake * pre = nullptr,
+          const RmsModulate * mod = nullptr)
+        : x(x_in), vnni(use_vnni) {
         if (!rounds_input(w)) return;
-        *this = Input(w, t, 0);
+        *this = Input(w, t, 0, use_vnni);
         const int64_t in = w.in;
         const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(kChunk, (t + 4 * threads() - 1) / (4 * threads())));
         parallel_for((t + chunk - 1) / chunk, [&](int64_t c) {
@@ -87,10 +96,10 @@ struct Input {
             for (int64_t r = c * chunk; r < std::min(t, (c + 1) * chunk); r++) {
                 if (mod) {
                     round_modulated_row(w, x_in + r * in, *mod, tmp, bf16 ? bf16 + r * row : nullptr,
-                                        u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
+                                        q8 ? q8 + r * row : nullptr, vnni, scales ? scales + r : nullptr);
                 } else if (pre) {
                     snake_round_row(w, x_in + r * in, *pre, tmp, bf16 ? bf16 + r * row : nullptr,
-                                    u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
+                                    q8 ? q8 + r * row : nullptr, vnni, scales ? scales + r : nullptr);
                 } else {
                     round(w, r, x_in + r * in);
                 }
@@ -99,17 +108,17 @@ struct Input {
     }
 
     void round(const Packed & w, int64_t r, const float * xr) const {
-        round_row(w, xr, bf16 ? bf16 + r * row : nullptr, u8 ? u8 + r * row : nullptr, scales ? scales + r : nullptr);
+        round_row(w, xr, bf16 ? bf16 + r * row : nullptr, q8 ? q8 + r * row : nullptr, vnni, scales ? scales + r : nullptr);
     }
 };
 
-inline int64_t row_bytes(const Packed & w) {
+inline int64_t row_bytes(const Packed & w, bool vnni = true) {
     switch (w.format) {
         case Format::F32:
         case Format::F16:
         case Format::Q8_0: return w.in * 4;  // its input is float32
         case Format::BF16: return even(w.in) * 2;
-        case Format::Int8: return blocks(w.in) * kBlock;
+        case Format::Int8: return blocks(w.in) * kBlock * (vnni ? 1 : 2);
     }
     return 0;
 }
@@ -142,8 +151,10 @@ Rows run_avx2_vnni;
 
 struct Products {
     Rows * int8;
+    bool vnni = false;
 
     int64_t output_tiles(const Packed & w) const { return w.format == Format::Int8 ? tiles8(w.out) : tiles(w.out); }
+    int64_t row_bytes(const Packed & w) const { return avx2::row_bytes(w, vnni); }
 
     void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) const;
     void conv1d_spectral(const float * x, int64_t t, const Packed * bins, const float * bias, int64_t dilation, float * y) const;

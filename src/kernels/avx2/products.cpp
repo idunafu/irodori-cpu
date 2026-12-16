@@ -15,6 +15,7 @@ namespace irodori::avx2 {
 
 thread_local Scratch<uint16_t> t_bf16[2];
 thread_local Scratch<uint8_t> t_u8[2];
+thread_local Scratch<int16_t> t_i16[2];
 thread_local Scratch<float> t_scales[2];
 thread_local Scratch<float> t_pre_row;
 
@@ -298,13 +299,13 @@ void out1_bf16(const Product & p, int64_t r_begin, int64_t r_end, const void * z
 
 void convolve(const Products & products, const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation,
               float * y, const Snake * pre) {
-    const Input in(w, x, t, pre);
+    const Input in(w, x, t, products.vnni, pre);
     products.run({convolution(in, t, w, bias, dilation, y)});
 }
 
 void convolve_transposed(const Products & products, const float * x, int64_t t, const Packed & w, const float * bias,
                          int64_t stride, float * y, const Snake * pre) {
-    const Input in(w, x, t, pre);
+    const Input in(w, x, t, products.vnni, pre);
     const int64_t half = stride / 2;
     std::vector<Product> ps;
     for (int64_t j = 0; j < stride; j++) {
@@ -409,6 +410,7 @@ Product convolution(const Input & in, int64_t t, const Packed & w, const float *
 void release_products_scratch() {
     for (auto & a : t_bf16) a = {};
     for (auto & a : t_u8) a = {};
+    for (auto & a : t_i16) a = {};
     for (auto & a : t_scales) a = {};
     t_pre_row = {};
 }
@@ -435,7 +437,7 @@ void Products::linear_group(const float * x, int64_t t, const LinearOut * outs, 
             src = work;
         }
     }
-    const Input in(*outs[0].w, src, t, nullptr, fused_mod);
+    const Input in(*outs[0].w, src, t, vnni, nullptr, fused_mod);
     std::vector<Product> ps;
     ps.reserve((size_t) n);
     for (int i = 0; i < n; i++) {
