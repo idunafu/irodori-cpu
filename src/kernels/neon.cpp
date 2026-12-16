@@ -22,12 +22,16 @@ const Isa kNeon = {"neon", {6, 16, 1}, {6, 16, 1}, {4, 16, 2}, Form::BF16Wide, r
 
 namespace {
 
-/** f(i, n) for the vectors of [0, n), n the values left, cut into chunks for the threads. */
-template <typename F> void elementwise(int64_t n, F && f) {
-    constexpr int64_t chunk = 16 * 1024;
-    parallel_for((n + chunk - 1) / chunk, [&](int64_t c) {
-        for (int64_t i = c * chunk; i < std::min(n, (c + 1) * chunk); i += 4) f(i, n - i);
-    });
+/** Chunk [begin, end) for elementwise ops, shrunk when n < threads() * 16384 so every thread gets work. */
+template <typename F> void elementwise_chunks(int64_t n, F && f) {
+    constexpr int64_t max_chunk = 16 * 1024;
+    const int64_t want = std::max<int64_t>(1, threads());
+    int64_t chunk = max_chunk;
+    if (n < want * max_chunk) {
+        const int64_t target = (n + want - 1) / want;
+        chunk = std::min<int64_t>(max_chunk, std::max<int64_t>(1024, (target + 15) / 16 * 16));
+    }
+    parallel_for((n + chunk - 1) / chunk, [&](int64_t c) { f(c * chunk, std::min(n, (c + 1) * chunk)); });
 }
 
 /** f(r) for each row, 16 rows to a job. */
@@ -40,18 +44,58 @@ template <typename F> void each_row(int64_t rows, F && f) {
 }  // namespace
 
 void swiglu(float * a, const float * b, int64_t n) {
-    elementwise(n, [&](int64_t i, int64_t left) {
-        const float32x4_t x = load(a + i, left);
-        store(a + i, vmulq_f32(vmulq_f32(x, sigmoid_ps(x)), load(b + i, left)), left);
+    elementwise_chunks(n, [a, b](int64_t begin, int64_t end) {
+        const float32x4_t one = set(1.0f);
+        int64_t i = begin;
+        for (; i + 16 <= end; i += 16) {
+            float32x4_t x[4], u[4], e[4], s[4];
+            UNROLL for (int j = 0; j < 4; j++) x[j] = vld1q_f32(a + i + 4 * j);
+            UNROLL for (int j = 0; j < 4; j++) u[j] = vld1q_f32(b + i + 4 * j);
+            UNROLL for (int j = 0; j < 4; j++) e[j] = exp_ps(vnegq_f32(x[j]));
+            UNROLL for (int j = 0; j < 4; j++) s[j] = vdivq_f32(one, vaddq_f32(one, e[j]));
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(a + i + 4 * j, vmulq_f32(vmulq_f32(x[j], s[j]), u[j]));
+        }
+        for (; i < end; i += 4) {
+            const int64_t left = end - i;
+            const float32x4_t x = load(a + i, left);
+            store(a + i, vmulq_f32(vmulq_f32(x, sigmoid_ps(x)), load(b + i, left)), left);
+        }
     });
 }
 
 void sigmoid_gate(float * y, const float * g, int64_t n) {
-    elementwise(n, [&](int64_t i, int64_t left) { store(y + i, vmulq_f32(load(y + i, left), sigmoid_ps(load(g + i, left))), left); });
+    elementwise_chunks(n, [y, g](int64_t begin, int64_t end) {
+        const float32x4_t one = set(1.0f);
+        int64_t i = begin;
+        for (; i + 16 <= end; i += 16) {
+            float32x4_t v[4], u[4], e[4], s[4];
+            UNROLL for (int j = 0; j < 4; j++) v[j] = vld1q_f32(y + i + 4 * j);
+            UNROLL for (int j = 0; j < 4; j++) u[j] = vld1q_f32(g + i + 4 * j);
+            UNROLL for (int j = 0; j < 4; j++) e[j] = exp_ps(vnegq_f32(u[j]));
+            UNROLL for (int j = 0; j < 4; j++) s[j] = vdivq_f32(one, vaddq_f32(one, e[j]));
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(y + i + 4 * j, vmulq_f32(v[j], s[j]));
+        }
+        for (; i < end; i += 4) {
+            const int64_t left = end - i;
+            store(y + i, vmulq_f32(load(y + i, left), sigmoid_ps(load(g + i, left))), left);
+        }
+    });
 }
 
 void tanh_op(float * x, int64_t n) {
-    elementwise(n, [&](int64_t i, int64_t left) { store(x + i, tanh_ps(load(x + i, left)), left); });
+    elementwise_chunks(n, [x](int64_t begin, int64_t end) {
+        int64_t i = begin;
+        for (; i + 16 <= end; i += 16) {
+            float32x4_t v[4];
+            UNROLL for (int j = 0; j < 4; j++) v[j] = vld1q_f32(x + i + 4 * j);
+            UNROLL for (int j = 0; j < 4; j++) v[j] = tanh_ps(v[j]);
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(x + i + 4 * j, v[j]);
+        }
+        for (; i < end; i += 4) {
+            const int64_t left = end - i;
+            store(x + i, tanh_ps(load(x + i, left)), left);
+        }
+    });
 }
 
 void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha, const float * inv_alpha) {
