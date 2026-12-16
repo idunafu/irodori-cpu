@@ -1201,6 +1201,24 @@ alternately over 3 rounds (medians, ms, `kernels-check` bit-exact):
 1-thread residual units stayed unchanged (1.00x to 1.02x), and 1-thread `conv_out` (1.21x int8, 1.28x bf16), `swiglu`
 (1.68x), `sigmoid_gate` (1.83x) and `tanh` (1.66x) gained as well.
 
+Two more bottlenecks were fixed on top of those in 54c7c85 (separating int8 and FP/BF16 paths in `neon-codec.cpp`'s
+`run_dense()` to remove the per-4-row `memset`, adding `zip1`/`zip2` and 2 accumulators at FP/BF16, and sharing weights
+across 4 rows in `dot_dotprod_int8` and `dot_neon_int8`) and d51256b (4x unrolling `neon-attention.cpp`'s `convert_row`,
+softmax and output scaling, rounding each BF16 softmax weight once, and packing V directly into panels when `l.group == 1`).
+Alternately over 3 rounds on the same Neoverse-N1 (medians, ms; `kernels-check` bit-exact at int8 and `attention bf16`,
+`tests/isa-audit.py` 0 shared functions):
+
+| Operation | Set, threads | Before | After | Speedup |
+|---|---|---|---|---|
+| `run_dense` 96->1 k7, `t=48000` (int8 / f32 / bf16) | `dotprod`, 4T | 0.746 / 2.845 / 3.023 | 0.492 / 0.821 / 0.823 | 1.52x / 3.47x / 3.67x |
+| Full `conv_out` 96->1 k7, `t=48000` (int8 / f32 / bf16) | `dotprod`, 4T | 2.891 / 4.162 / 5.408 | 2.586 / 2.166 / 3.249 | 1.12x / 1.92x / 1.66x |
+| `run_dense` / full `conv_out` 96->1 k7, `t=48000` (int8) | `neon`, 1T | 2.938 / 11.41 | 2.528 / 10.64 | 1.16x / 1.07x |
+| DiT `attention` f32, `q=137 / 240 / 345 / 600` | `dotprod`, 4T | 1.78 / 4.16 / 7.60 / 20.11 | 1.61 / 3.79 / 6.94 / 18.49 | 1.09x to 1.11x |
+
+1-thread `run_dense` gained 1.62x (int8), 3.53x (f32) and 4.13x (bf16); `build/attention-bench` rose from 25.0–27.0 to
+27.4–29.5 GFLOPS on 1 thread and from 91.7–103.5 to 100.1–110.4 GFLOPS on 4. `attention` bf16 gained 1.10x from 0b0ad37's
+4x `round_values` (21.27 to 19.12 ms on 1 thread, `q=240`) and another 1.01x–1.02x from d51256b (to 18.97 ms).
+
 ### Continuations
 
 The checks of a continuation against the official implementation on an Apple M5 with the plain kernels (2026-12-16,
@@ -1337,9 +1355,8 @@ Without the continuation it peaked at 812 and 820 MiB there, so a continuation o
 - No ARM set has run a full model on a core but the M5's and a Neoverse V2's (The ARM sets, above; Neoverse N1 was
   microbenchmarked without a model, and GitHub's runners ran `kernels-check`): the Cortex-A53, A72 and A76, other
   Neoverse cores, Apple's M1 to M4 and SME on Linux are not measured. Remaining ARM bottlenecks found on Neoverse N1
-  with GCC 11 (The ARM sets, above): register spills in `neon-tiles.cpp` (`tile<F32/F16/BF16/Q8, 6>` and `tile_int8<4>`),
-  `run_dense`'s per-4-row `memset` and single-accumulator `dot_*_int8`, `attention_bf16`'s double `bf16_round`, and
-  `neon-spectral.cpp`'s 32-point FFT stack spills.
+  with GCC 11 (The ARM sets, above): register spills in `neon-tiles.cpp` (`tile<F32/F16/BF16/Q8, 6>` and `tile_int8<4>`)
+  and `neon-spectral.cpp`'s 32-point FFT stack spills.
 - bf16's rounding of the products' inputs costs the codec 3% on Zen 5 since the sets share it (Every AVX-512 CPU,
   above); a build of the shared code for `avx512` and `amx` alone, with AVX512_BF16, would take it back.
 - On Sapphire Rapids vdpbf16ps ran bf16 slower than `avx512-skx`'s FMA (above). Muse's Intel host (Cooper Lake) has
