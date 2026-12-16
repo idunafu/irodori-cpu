@@ -63,10 +63,10 @@ Muse. Earlier versions of the model are not read.
   (vdpbf16ps, `-mavx512bf16`), with `avx512-skx.cpp` doing without them (int8 by vpmaddubsw and vpmaddwd, the
   input's sign moved onto the weight so that the 16-bit pairs never saturate; BF16 widened to float32 for FMA), and
   `src/kernels/amx.cpp` the rounded products on AMX tiles, on Linux. `src/kernels/avx2/` holds the AVX2/FMA/F16C
-  family in the same split: `avx2.cpp` (element-wise ops, float32 attention, and pure-AVX2 int8 via `vpabsb`,
-  `vpsignb`, `vpmaddubsw` and `vpmaddwd`), `products.cpp` (F32, F16, Q8_0 and widened BF16 products and linear_group),
-  `codec.cpp`, `spectral.cpp` (sharing `spectral::Fft` on 8 lanes), `pack.cpp`, `int8.h`, `attention.h`,
-  `attention-bf16.h`, `products.h`, `avx2.h`, and `vnni.cpp` (256-bit `vpdpbusd`, `-mavxvnni`). `src/kernels/spectral.h`
+  family in the same split: `avx2.cpp` (element-wise ops, float32 attention, and pure-AVX2 int8 dispatch), `products.cpp`
+  (F32, F16, Q8_0 and widened BF16 products and linear_group), `codec.cpp`, `spectral.cpp` (sharing `spectral::Fft` on
+  8 lanes), `pack.cpp`, `int8.h` (5×16 `vpmovsxbw`+`vpmaddwd` for pure AVX2 and 5×16 `vpdpbusd` for AVX-VNNI),
+  `attention.h`, `attention-bf16.h`, `products.h`, `avx2.h`, and `vnni.cpp` (256-bit `vpdpbusd`, `-mavxvnni`). `src/kernels/spectral.h`
   the DFTs and the bins' weights, which the plain, AVX-512 and AVX2 sets share, so that they compute the same values;
   `src/kernels/dispatch.cpp` the sets, the first that runs the precision chosen for the CPU. `src/numeric.h`: the
   rounding to half precision and BF16 and the int8 quantization that every set shares, so that the plain kernels
@@ -165,8 +165,8 @@ Build with `cmake -B build && cmake --build build -j`.
   AVX-512 set, and every thread granted the tile data) runs the int8 and BF16 products on tiles and the rest as
   `avx512` does; `avx512` takes vpdpbusd and vdpbf16ps; `avx512-vnni` (Cascade Lake, Ice Lake) vpdpbusd, with BF16
   widened for FMA; `avx512-skx` (Skylake-SP) neither; `avx2-vnni` (Intel 12th gen+, Zen 5) AVX2/FMA/F16C with 256-bit
-  AVX-VNNI `vpdpbusd` and BF16 widened for FMA; `avx2` (Haswell+, Zen 2/3) AVX2/FMA/F16C with int8 via `vpabsb`,
-  `vpsignb`, `vpmaddubsw` and `vpmaddwd`, and BF16 widened for FMA. Every x86 set runs `f32`, `bf16`, `int8`,
+  AVX-VNNI `vpdpbusd` and BF16 widened for FMA; `avx2` (Haswell+, Zen 2/3) AVX2/FMA/F16C with int8 via `vpmovsxbw`
+  and `vpmaddwd` (5×16 spill-free tiles on `int16_t` inputs), and BF16 widened for FMA. Every x86 set runs `f32`, `bf16`, `int8`,
   `attention=bf16` and compact `Q8_0` weights. The first that runs the precision asked for is chosen (at bf16 on Ice
   Lake, `avx512-vnni`); `IRODORI_KERNELS=<name>` forces one and fails if it cannot run.
 - The kernels of each ISA live in a folder of their own behind one interface; another ISA is another folder.
@@ -1022,7 +1022,13 @@ gives identical audio between `avx2-vnni` and `avx2`: 19.09 dB vs `plain` at `in
 | `avx512` | 69.5 ms | 121.9 ms | 232.7 ms | 400.2 ms | 667.7 ms | 1221.8 ms |
 | `avx512-skx` | 169.9 ms | 223.9 ms | — | — | — | — |
 | `avx2-vnni` | 128.5 ms | 448.3 ms | 428.2 ms | 729.1 ms | 2341.7 ms | 2195.5 ms |
-| `avx2` | 301.6 ms | 448.3 ms | 425.8 ms | 1511.1 ms | 2341.7 ms | 2198.1 ms |
+| `avx2` | 274.1 ms | 448.3 ms | 425.8 ms | 1423.4 ms | 2341.7 ms | 2198.1 ms |
+
+On the 20 sentences (`bench/worker-bench.py`, 144.4 s of speech, 4 threads on `taskset -c 0-3`, 3 alternating rounds,
+steal 0.00%, v5-Small-MF Q8_0 at int8 and F16 at f32): `avx2-vnni` int8 RTFx 14.225 (914 MiB RSS; text 0.52 s,
+sampling 4.02 s, codec 5.51 s), `avx2` int8 RTFx 7.265 (930 MiB RSS; text 0.52 s, sampling 8.42 s, codec 10.79 s;
++6.4% over the earlier `vpabsb`+`vpsignb`+`vpmaddubsw`+`vpmaddwd` 4×16 tile at 6.825), and `avx2` f32 RTFx 4.750
+(1731 MiB RSS; text 0.52 s, sampling 12.99 s, codec 16.64 s).
 
 ### Open questions
 
