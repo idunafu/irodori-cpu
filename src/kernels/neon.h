@@ -185,29 +185,49 @@ template <class Value>
 inline void round_values(Form form, int64_t in, const Value & value, const float * direct, float * tmp, void * out, float * scale) {
     if (form == Form::F32) {
         float * y = static_cast<float *>(out);
-        for (int64_t i = 0; i < in; i += 4) store(y + i, value(i, in - i), in - i);
+        int64_t i = 0;
+        for (; i + 16 <= in; i += 16) {
+            float32x4_t v[4];
+            UNROLL for (int j = 0; j < 4; j++) v[j] = value(i + 4 * j, 4);
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(y + i + 4 * j, v[j]);
+        }
+        for (; i < in; i += 4) store(y + i, value(i, in - i), in - i);
         return;
     }
     if (form == Form::BF16Wide) {
         float * y = static_cast<float *>(out);
-        for (int64_t i = 0; i < in; i += 4) store(y + i, vreinterpretq_f32_u32(bf16_round(value(i, in - i))), in - i);
+        int64_t i = 0;
+        for (; i + 16 <= in; i += 16) {
+            float32x4_t v[4];
+            UNROLL for (int j = 0; j < 4; j++) v[j] = value(i + 4 * j, 4);
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(y + i + 4 * j, vreinterpretq_f32_u32(bf16_round(v[j])));
+        }
+        for (; i < in; i += 4) store(y + i, vreinterpretq_f32_u32(bf16_round(value(i, in - i))), in - i);
         return;
     }
     if (form == Form::BF16) {
         uint16_t * y = static_cast<uint16_t *>(out);
-        for (int64_t i = 0; i < in; i += 4) vst1_u16(y + i, vshrn_n_u32(bf16_round(value(i, in - i)), 16));
-        for (int64_t i = (in + 3) / 4 * 4; i < padded(form, in); i++) y[i] = 0;
+        int64_t i = 0;
+        for (; i + 16 <= in; i += 16) {
+            float32x4_t v[4];
+            UNROLL for (int j = 0; j < 4; j++) v[j] = value(i + 4 * j, 4);
+            UNROLL for (int j = 0; j < 4; j++) vst1_u16(y + i + 4 * j, vshrn_n_u32(bf16_round(v[j]), 16));
+        }
+        for (; i < in; i += 4) vst1_u16(y + i, vshrn_n_u32(bf16_round(value(i, in - i)), 16));
+        for (int64_t j = (in + 3) / 4 * 4; j < padded(form, in); j++) y[j] = 0;
         return;
     }
     float32x4_t most[4];
     for (auto & v : most) v = vdupq_n_f32(0);
     int64_t i = 0;
     for (; i + 16 <= in; i += 16) {
-        UNROLL for (int j = 0; j < 4; j++) {
-            const float32x4_t v = value(i + 4 * j, 4);
-            if (!direct) vst1q_f32(tmp + i + 4 * j, v);
-            most[j] = vmaxq_f32(most[j], vabsq_f32(v));
+        // Compute all four vectors before storing to tmp so alias analysis does not serialize value() (e.g. snake_ps).
+        float32x4_t v[4];
+        UNROLL for (int j = 0; j < 4; j++) v[j] = value(i + 4 * j, 4);
+        if (!direct) {
+            UNROLL for (int j = 0; j < 4; j++) vst1q_f32(tmp + i + 4 * j, v[j]);
         }
+        UNROLL for (int j = 0; j < 4; j++) most[j] = vmaxq_f32(most[j], vabsq_f32(v[j]));
     }
     for (; i < in; i += 4) {
         const float32x4_t v = value(i, in - i);
