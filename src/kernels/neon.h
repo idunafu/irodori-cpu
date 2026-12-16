@@ -124,10 +124,14 @@ inline float32x4_t snake_ps(float32x4_t v, const Snake & s, int64_t i, int64_t n
 
 /** y[c] = the snake of x[c]; y may be x. */
 inline void snake_row(const float * x, float * y, int64_t c, const Snake & s) {
+    const float * alpha = s.alpha, * inv_alpha = s.inv_alpha;
     int64_t i = 0;
     for (; i + 16 <= c; i += 16) {
         float32x4_t v[4];
-        UNROLL for (int j = 0; j < 4; j++) v[j] = snake_ps(vld1q_f32(x + i + 4 * j), s, i + 4 * j, 4);
+        UNROLL for (int j = 0; j < 4; j++) {
+            const float32x4_t xv = vld1q_f32(x + i + 4 * j);
+            v[j] = vfmaq_f32(xv, sin2_ps(vmulq_f32(xv, vld1q_f32(alpha + i + 4 * j))), vld1q_f32(inv_alpha + i + 4 * j));
+        }
         UNROLL for (int j = 0; j < 4; j++) vst1q_f32(y + i + 4 * j, v[j]);
     }
     for (; i < c; i += 4) store(y + i, snake_ps(load(x + i, c - i), s, i, c - i), c - i);

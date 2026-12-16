@@ -25,7 +25,7 @@ namespace {
 /** Chunk [begin, end) for elementwise ops, shrunk when n < threads() * 16384 so every thread gets work. */
 template <typename F> void elementwise_chunks(int64_t n, F && f) {
     constexpr int64_t max_chunk = 16 * 1024;
-    const int64_t want = std::max<int64_t>(1, threads());
+    const int64_t want = in_parallel() ? 1 : std::max<int64_t>(1, threads());
     int64_t chunk = max_chunk;
     if (n < want * max_chunk) {
         const int64_t target = (n + want - 1) / want;
