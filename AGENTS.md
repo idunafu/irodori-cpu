@@ -1171,6 +1171,36 @@ chosen, `tests/say-snr.py` gave 87.4 dB at f32 for `i8mm`, `dotprod` and `neon`,
 passed. `bench/release-runs.py`, v5-Small-MF's Q8_0 file at int8 in a voice file (142.3 s of speech), 2 rounds: RTFx
 7.196 and 7.210 on 4 threads (sampling 7.43 s, codec 10.64 s, the peak 908 MiB) and 3.658 and 3.666 on 2 (888 MiB).
 
+Profiled and disassembled on a 4-core ARM Neoverse-N1 (`asimddp`, no i8mm/bf16/sme, Ubuntu 22.04, GCC 11.4.0, booted
+2026-12-15 15:17 UTC): `bench/peak-arm` gave fma_f32 47.6, 95.4 and 189.4 GFLOPS, smull 47.6, 94.6 and 190.0 GOPS, sdot
+190.5, 381.5 and 761.7 GOPS and memory read 15.2, 27.7 and 52.5 GB/s on 1, 2 and 4 threads (~2.98 GHz; `fmla`, `sdot`
+and `zip1`/`zip2` at 2.00 inst/cycle, `shll`, `sxtl`, `smull`/`smlal` and `sadalp` at 1.00, `fcvtl`/`fcvtl2` and `scvtf`
+at 0.50). `kernels-check` passed on `dotprod` and `neon` at every precision, and `tests/isa-audit.py` reported 0 shared
+functions above ARMv8.0. `dotprod`'s int8 main loop had zero spills and reached 88 to 90% of sdot's peak on 1 thread (79
+to 87% on 4). Under GCC 11, `neon-tiles.cpp`'s inner loops spilled registers (`tile<F32, 6>` 11 spills, 80% of peak
+against Clang 14's 0 spills and 87%; `tile<F16/BF16, 6>` 28 spills, 62% and 67%; `tile<Q8, 6>` 10 spills per input, 41%;
+`tile_int8<4>` 12 spills and `ldrsh`+`dup`, 76% against Clang 14's 85%), `run_dense` emitted a `memset` per 4 rows
+(`dot_dotprod_int8` and `dot_neon_int8` using 1 accumulator), `attention_bf16` called `bf16_round` twice per softmax
+weight, and `neon-spectral.cpp`'s 32-point inverse FFT spilled 81 loads and 82 stores per 4 channels.
+
+Three bottlenecks were fixed in fa15e33 (adaptive tile-aligned chunks in `neon-codec.cpp`'s `unit()` and adaptive
+`group_blocks()` in `neon-spectral.cpp`), 0b0ad37 (evaluating 4 vectors before storing to `tmp` in `neon.h`'s
+`round_values()`, avoiding GCC alias serialization of `snake_ps`), and 73604c6 (4x unrolling and dynamic chunking of
+`swiglu`, `sigmoid_gate` and `tanh_op` in `neon.cpp`, 0 main-loop spills). Microbenchmarked on the Neoverse-N1
+alternately over 3 rounds (medians, ms, `kernels-check` bit-exact):
+
+| Operation | Set, threads | Before | After | Speedup |
+|---|---|---|---|---|
+| Codec `blk.0` direct 768 ch, `t=100` (3 units, int8 / f32) | `dotprod`, 4T | 17.16 / 91.86 | 5.26 / 28.06 | 3.26x / 3.27x |
+| Codec `blk.0` direct 768 ch, `t=100` / `t=200` (3 units, int8) | `neon`, 4T | 76.71 / 77.29 | 22.57 / 42.26 | 3.40x / 1.83x |
+| Codec `blk.1` spectral 384 ch, `t=800` (3 units, int8) | `dotprod` / `neon`, 4T | 12.35 / 38.78 | 6.45 / 22.86 | 1.91x / 1.70x |
+| Codec `conv_out` 96->1 k7, `t=48000` (int8 / bf16) | `dotprod`, 4T | 3.63 / 7.16 | 2.89 / 5.45 | 1.26x / 1.31x |
+| DiT `swiglu` (240x3584) / `sigmoid_gate` (240x1280) | `dotprod`, 4T | 0.738 / 0.260 | 0.371 / 0.162 | 1.99x / 1.60x |
+| Codec `tanh` (48,000 samples) | `dotprod`, 4T | 0.094 | 0.037 | 2.50x |
+
+1-thread residual units stayed unchanged (1.00x to 1.02x), and 1-thread `conv_out` (1.21x int8, 1.28x bf16), `swiglu`
+(1.68x), `sigmoid_gate` (1.83x) and `tanh` (1.66x) gained as well.
+
 ### Continuations
 
 The checks of a continuation against the official implementation on an Apple M5 with the plain kernels (2026-12-16,
@@ -1304,8 +1334,12 @@ Without the continuation it peaked at 812 and 820 MiB there, so a continuation o
 - `avx-vnni` has not run on a CPU it is chosen on (Intel's Alder Lake and later clients), only forced on the Zen 5 and
   Sapphire Rapids, so its speed is not known.
 - 0.1.8's release archive stops with SIGILL on x86 CPUs without AVX-512 (The AVX2 set, above).
-- No ARM set has run on a core but the M5's, GitHub's runners' and a Neoverse V2's (The ARM sets, above): the
-  Cortex-A53, A72 and A76, other Neoverse cores, Apple's M1 to M4 and SME on Linux are not measured.
+- No ARM set has run a full model on a core but the M5's and a Neoverse V2's (The ARM sets, above; Neoverse N1 was
+  microbenchmarked without a model, and GitHub's runners ran `kernels-check`): the Cortex-A53, A72 and A76, other
+  Neoverse cores, Apple's M1 to M4 and SME on Linux are not measured. Remaining ARM bottlenecks found on Neoverse N1
+  with GCC 11 (The ARM sets, above): register spills in `neon-tiles.cpp` (`tile<F32/F16/BF16/Q8, 6>` and `tile_int8<4>`),
+  `run_dense`'s per-4-row `memset` and single-accumulator `dot_*_int8`, `attention_bf16`'s double `bf16_round`, and
+  `neon-spectral.cpp`'s 32-point FFT stack spills.
 - bf16's rounding of the products' inputs costs the codec 3% on Zen 5 since the sets share it (Every AVX-512 CPU,
   above); a build of the shared code for `avx512` and `amx` alone, with AVX512_BF16, would take it back.
 - On Sapphire Rapids vdpbf16ps ran bf16 slower than `avx512-skx`'s FMA (above). Muse's Intel host (Cooper Lake) has
