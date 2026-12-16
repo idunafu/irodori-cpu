@@ -6,15 +6,16 @@
 #include "kernels.h"
 #include "parallel.h"
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
 #if defined(__x86_64__) && defined(__linux__)
 #include <atomic>
 #include <cerrno>
 #include <cstring>
-#include <cpuid.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-
-#include "parallel.h"
 #endif
 
 namespace irodori {
@@ -34,6 +35,10 @@ int request_amx_tiles() {
 const Kernels & avx512_kernels();
 const Kernels & avx512_skx_kernels();
 const Kernels & avx512_vnni_kernels();
+#if defined(IRODORI_HAVE_AVX_VNNI)
+const Kernels & avx2_vnni_kernels();
+#endif
+const Kernels & avx2_kernels();
 #endif
 
 const char * precision_name(Precision p) {
@@ -103,6 +108,37 @@ Fit plain_fit(const Precisions &, std::string & note) {
 }
 
 #if defined(__x86_64__)
+Fit avx2_fit(const Precisions & p, std::string & note) {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma") || !__builtin_cpu_supports("f16c")) {
+        note = "the CPU lacks AVX2, FMA or F16C";
+        return Fit::LacksSet;
+    }
+    note = "AVX2/FMA/F16C";
+    if (uses(p, Precision::BF16)) note += ", bf16 widened for FMA";
+    if (uses(p, Precision::Int8)) note += ", int8 with vpmaddubsw and vpmaddwd";
+    return Fit::Runs;
+}
+
+#if defined(IRODORI_HAVE_AVX_VNNI)
+bool cpu_has_avx_vnni() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid_count(7, 1, &a, &b, &c, &d)) return false;
+    return (a & (1u << 4)) != 0;
+}
+
+Fit avx2_vnni_fit(const Precisions & p, std::string & note) {
+    if (avx2_fit({}, note) != Fit::Runs) return Fit::LacksSet;
+    if (!cpu_has_avx_vnni()) {
+        note = "the CPU lacks AVX-VNNI";
+        return Fit::LacksSet;
+    }
+    note += ", AVX-VNNI";
+    if (uses(p, Precision::BF16)) note += ", bf16 widened for FMA";
+    return Fit::Runs;
+}
+#endif
+
 Fit avx512_skx_fit(const Precisions & p, std::string & note) {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl")) {
@@ -186,6 +222,10 @@ const std::vector<KernelSet> & kernel_sets() {
         {"avx512", avx512_fit, avx512_kernels},
         {"avx512-vnni", avx512_vnni_fit, avx512_vnni_kernels},
         {"avx512-skx", avx512_skx_fit, avx512_skx_kernels},
+#if defined(IRODORI_HAVE_AVX_VNNI)
+        {"avx2-vnni", avx2_vnni_fit, avx2_vnni_kernels},
+#endif
+        {"avx2", avx2_fit, avx2_kernels},
 #endif
         {"plain", plain_fit, plain_kernels},
     };
