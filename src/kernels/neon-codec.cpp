@@ -8,49 +8,131 @@
 
 namespace irodori::neon {
 
+namespace {
+
+thread_local std::vector<uint8_t> t_dense_zeros;
+
+template <bool Wbf16, bool Xbf16, int N>
+void dense_fp_rows(const Product & p, int64_t r0, int64_t bytes, int64_t in, const uint8_t * zeros) {
+    const Packed & w = *p.w;
+    const uint16x8_t zero16 = vdupq_n_u16(0);
+    float32x4_t acc0[N], acc1[N];
+    UNROLL for (int i = 0; i < N; i++) {
+        acc0[i] = set(0);
+        acc1[i] = set(0);
+    }
+    for (int j = 0; j < p.n_terms; j++) {
+        const Term & term = p.terms[j];
+        const uint8_t * x[N];
+        if (r0 >= term.lo && r0 + N <= term.hi) {
+            const uint8_t * base = term.x + (r0 + term.offset) * bytes;
+            UNROLL for (int i = 0; i < N; i++) x[i] = base + i * bytes;
+        } else {
+            UNROLL for (int i = 0; i < N; i++) {
+                const int64_t r = r0 + i;
+                x[i] = r >= term.lo && r < term.hi ? term.x + (r + term.offset) * bytes : zeros;
+            }
+        }
+        int64_t k = 0;
+        for (; k + 8 <= w.in; k += 8) {
+            float32x4_t w0, w1;
+            if constexpr (Wbf16) {
+                const uint16x8_t wh = vld1q_u16(static_cast<const uint16_t *>(w.values) + term.tap * in + k);
+                w0 = vreinterpretq_f32_u16(vzip1q_u16(zero16, wh));
+                w1 = vreinterpretq_f32_u16(vzip2q_u16(zero16, wh));
+            } else {
+                const float * wp = static_cast<const float *>(w.values) + term.tap * in + k;
+                w0 = vld1q_f32(wp);
+                w1 = vld1q_f32(wp + 4);
+            }
+            UNROLL for (int i = 0; i < N; i++) {
+                if constexpr (Xbf16) {
+                    const uint16x8_t xh = vld1q_u16(reinterpret_cast<const uint16_t *>(x[i]) + k);
+                    acc0[i] = vfmaq_f32(acc0[i], w0, vreinterpretq_f32_u16(vzip1q_u16(zero16, xh)));
+                    acc1[i] = vfmaq_f32(acc1[i], w1, vreinterpretq_f32_u16(vzip2q_u16(zero16, xh)));
+                } else {
+                    const float * xp = reinterpret_cast<const float *>(x[i]) + k;
+                    acc0[i] = vfmaq_f32(acc0[i], w0, vld1q_f32(xp));
+                    acc1[i] = vfmaq_f32(acc1[i], w1, vld1q_f32(xp + 4));
+                }
+            }
+        }
+        for (; k < w.in; k += 4) {
+            const float32x4_t wv = Wbf16
+                ? vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(static_cast<const uint16_t *>(w.values) + term.tap * in + k), 16))
+                : vld1q_f32(static_cast<const float *>(w.values) + term.tap * in + k);
+            UNROLL for (int i = 0; i < N; i++) {
+                const float32x4_t xv = Xbf16
+                    ? vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(reinterpret_cast<const uint16_t *>(x[i]) + k), 16))
+                    : load(reinterpret_cast<const float *>(x[i]) + k, w.in - k);
+                acc0[i] = vfmaq_f32(acc0[i], wv, xv);
+            }
+        }
+    }
+    const float bias0 = p.bias[0];
+    UNROLL for (int i = 0; i < N; i++) p.y[(r0 + i - p.y_from) * p.y_stride] = bias0 + vaddvq_f32(vaddq_f32(acc0[i], acc1[i]));
+}
+
+template <bool Wbf16, bool Xbf16>
+void run_dense_fp(const Product & p, int64_t r_begin, int64_t r_end, int64_t bytes, int64_t in, const uint8_t * zeros) {
+    int64_t r0 = r_begin;
+    for (; r0 + 4 <= r_end; r0 += 4) dense_fp_rows<Wbf16, Xbf16, 4>(p, r0, bytes, in, zeros);
+    switch (r_end - r0) {
+        case 1: dense_fp_rows<Wbf16, Xbf16, 1>(p, r0, bytes, in, zeros); break;
+        case 2: dense_fp_rows<Wbf16, Xbf16, 2>(p, r0, bytes, in, zeros); break;
+        case 3: dense_fp_rows<Wbf16, Xbf16, 3>(p, r0, bytes, in, zeros); break;
+        default: break;
+    }
+}
+
+}  // namespace
+
 void run_dense(const Isa & isa, const Product & p, int64_t r_begin, int64_t r_end) {
     const Packed & w = *p.w;
     const Form f = form(isa, w.format);
     const int64_t bytes = row_bytes(f, w.in), in = padded(w.format == Format::Int8 ? Form::Int8 : Form::BF16, w.in);
-    const std::vector<uint8_t> zeros((size_t) bytes, 0);
-    constexpr int kAtOnce = 4;
-    for (int64_t r0 = r_begin; r0 < r_end; r0 += kAtOnce) {
-        const int n = (int) std::min<int64_t>(kAtOnce, r_end - r0);
-        float y[kAtOnce];
-        float32x4_t acc[kAtOnce];
-        for (int i = 0; i < n; i++) {
-            y[i] = p.bias[0];
-            acc[i] = set(0);
-        }
-        for (int j = 0; j < p.n_terms; j++) {
-            const Term & term = p.terms[j];
-            const uint8_t * x[kAtOnce];
-            float scales[kAtOnce];
-            for (int i = 0; i < n; i++) {
-                const int64_t r = r0 + i;
-                const bool there = r >= term.lo && r < term.hi;
-                x[i] = there ? term.x + (r + term.offset) * bytes : zeros.data();
-                scales[i] = there && p.x_scales ? p.x_scales[r + term.offset] : 0.0f;
-            }
-            if (w.format == Format::Int8) {
-                int32_t sums[kAtOnce];
-                isa.dot_int8(reinterpret_cast<const int8_t * const *>(x), n, static_cast<const int8_t *>(w.values) + term.tap * in, in, sums);
-                for (int i = 0; i < n; i++) y[i] = std::fma((float) sums[i], w.scales[(size_t) term.tap] * scales[i], y[i]);
-                continue;
-            }
-            for (int64_t k = 0; k < w.in; k += 4) {
-                const float32x4_t wv = w.format == Format::BF16
-                    ? vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(static_cast<const uint16_t *>(w.values) + term.tap * in + k), 16))
-                    : vld1q_f32(static_cast<const float *>(w.values) + term.tap * in + k);
-                for (int i = 0; i < n; i++) {
-                    const float32x4_t xv = f == Form::BF16
-                        ? vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(reinterpret_cast<const uint16_t *>(x[i]) + k), 16))
-                        : load(reinterpret_cast<const float *>(x[i]) + k, w.in - k);
-                    acc[i] = vfmaq_f32(acc[i], wv, xv);
+    if ((int64_t) t_dense_zeros.size() < bytes) t_dense_zeros.assign((size_t) bytes, 0);
+    const uint8_t * zeros = t_dense_zeros.data();
+    if (w.format == Format::Int8) {
+        constexpr int kAtOnce = 4;
+        const float bias0 = p.bias[0];
+        for (int64_t r0 = r_begin; r0 < r_end; r0 += kAtOnce) {
+            const int n = (int) std::min<int64_t>(kAtOnce, r_end - r0);
+            float y[kAtOnce];
+            for (int i = 0; i < n; i++) y[i] = bias0;
+            for (int j = 0; j < p.n_terms; j++) {
+                const Term & term = p.terms[j];
+                const int8_t * x[kAtOnce];
+                float scales[kAtOnce];
+                if (r0 >= term.lo && r0 + n <= term.hi) {
+                    const uint8_t * base = term.x + (r0 + term.offset) * bytes;
+                    const float * sp = p.x_scales ? p.x_scales + r0 + term.offset : nullptr;
+                    for (int i = 0; i < n; i++) {
+                        x[i] = reinterpret_cast<const int8_t *>(base + i * bytes);
+                        scales[i] = sp ? sp[i] : 0.0f;
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        const int64_t r = r0 + i;
+                        const bool there = r >= term.lo && r < term.hi;
+                        x[i] = reinterpret_cast<const int8_t *>(there ? term.x + (r + term.offset) * bytes : zeros);
+                        scales[i] = there && p.x_scales ? p.x_scales[r + term.offset] : 0.0f;
+                    }
                 }
+                int32_t sums[kAtOnce];
+                isa.dot_int8(x, n, static_cast<const int8_t *>(w.values) + term.tap * in, in, sums);
+                const float ws = w.scales[(size_t) term.tap];
+                for (int i = 0; i < n; i++) y[i] = std::fma((float) sums[i], ws * scales[i], y[i]);
             }
+            for (int i = 0; i < n; i++) p.y[(r0 + i - p.y_from) * p.y_stride] = y[i];
         }
-        for (int i = 0; i < n; i++) p.y[(r0 + i - p.y_from) * p.y_stride] = y[i] + vaddvq_f32(acc[i]);
+        return;
+    }
+    if (w.format == Format::BF16) {
+        if (f == Form::BF16) run_dense_fp<true, true>(p, r_begin, r_end, bytes, in, zeros);
+        else run_dense_fp<true, false>(p, r_begin, r_end, bytes, in, zeros);
+    } else {
+        run_dense_fp<false, false>(p, r_begin, r_end, bytes, in, zeros);
     }
 }
 
@@ -119,6 +201,7 @@ void unit(const Isa & isa, const float * x, float * out, int64_t t, const Residu
 }  // namespace
 
 void release_codec_scratch() {
+    std::vector<uint8_t>().swap(t_dense_zeros);
     t_unit_h = {};
     t_unit_x = {};
     t_unit_a = {};

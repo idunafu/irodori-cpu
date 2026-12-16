@@ -198,6 +198,24 @@ void run_neon_int8(const Block & b) {
 }
 
 void dot_neon_int8(const int8_t * const * x, int n, const int8_t * w, int64_t in, int32_t * sums) {
+    if (n == 4) {
+        const int8_t * x0 = x[0], * x1 = x[1], * x2 = x[2], * x3 = x[3];
+        int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+        for (int64_t i = 0; i < in; i += 16) {
+            const int8x16_t b = vld1q_s8(w + i);
+            const int8x8_t bl = vget_low_s8(b);
+            const int8x16_t v0 = vld1q_s8(x0 + i), v1 = vld1q_s8(x1 + i), v2 = vld1q_s8(x2 + i), v3 = vld1q_s8(x3 + i);
+            a0 = vpadalq_s16(a0, vmlal_high_s8(vmull_s8(vget_low_s8(v0), bl), v0, b));
+            a1 = vpadalq_s16(a1, vmlal_high_s8(vmull_s8(vget_low_s8(v1), bl), v1, b));
+            a2 = vpadalq_s16(a2, vmlal_high_s8(vmull_s8(vget_low_s8(v2), bl), v2, b));
+            a3 = vpadalq_s16(a3, vmlal_high_s8(vmull_s8(vget_low_s8(v3), bl), v3, b));
+        }
+        sums[0] = vaddvq_s32(a0);
+        sums[1] = vaddvq_s32(a1);
+        sums[2] = vaddvq_s32(a2);
+        sums[3] = vaddvq_s32(a3);
+        return;
+    }
     for (int r = 0; r < n; r++) {
         int32x4_t acc = vdupq_n_s32(0);
         for (int64_t i = 0; i < in; i += 16) {

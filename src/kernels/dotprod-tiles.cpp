@@ -96,10 +96,45 @@ void run_dotprod_int8(const Block & b) {
 }
 
 void dot_dotprod_int8(const int8_t * const * x, int n, const int8_t * w, int64_t in, int32_t * sums) {
+    if (n == 4) {
+        const int8_t * x0 = x[0], * x1 = x[1], * x2 = x[2], * x3 = x[3];
+        int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+        int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
+        int64_t i = 0;
+        for (; i + 32 <= in; i += 32) {
+            const int8x16_t w0 = vld1q_s8(w + i), w1 = vld1q_s8(w + i + 16);
+            a0 = vdotq_s32(a0, vld1q_s8(x0 + i), w0);
+            a1 = vdotq_s32(a1, vld1q_s8(x1 + i), w0);
+            a2 = vdotq_s32(a2, vld1q_s8(x2 + i), w0);
+            a3 = vdotq_s32(a3, vld1q_s8(x3 + i), w0);
+            b0 = vdotq_s32(b0, vld1q_s8(x0 + i + 16), w1);
+            b1 = vdotq_s32(b1, vld1q_s8(x1 + i + 16), w1);
+            b2 = vdotq_s32(b2, vld1q_s8(x2 + i + 16), w1);
+            b3 = vdotq_s32(b3, vld1q_s8(x3 + i + 16), w1);
+        }
+        for (; i < in; i += 16) {
+            const int8x16_t w0 = vld1q_s8(w + i);
+            a0 = vdotq_s32(a0, vld1q_s8(x0 + i), w0);
+            a1 = vdotq_s32(a1, vld1q_s8(x1 + i), w0);
+            a2 = vdotq_s32(a2, vld1q_s8(x2 + i), w0);
+            a3 = vdotq_s32(a3, vld1q_s8(x3 + i), w0);
+        }
+        sums[0] = vaddvq_s32(vaddq_s32(a0, b0));
+        sums[1] = vaddvq_s32(vaddq_s32(a1, b1));
+        sums[2] = vaddvq_s32(vaddq_s32(a2, b2));
+        sums[3] = vaddvq_s32(vaddq_s32(a3, b3));
+        return;
+    }
     for (int r = 0; r < n; r++) {
-        int32x4_t acc = vdupq_n_s32(0);
-        for (int64_t i = 0; i < in; i += 16) acc = vdotq_s32(acc, vld1q_s8(x[r] + i), vld1q_s8(w + i));
-        sums[r] = vaddvq_s32(acc);
+        const int8_t * xr = x[r];
+        int32x4_t a = vdupq_n_s32(0), b = vdupq_n_s32(0);
+        int64_t i = 0;
+        for (; i + 32 <= in; i += 32) {
+            a = vdotq_s32(a, vld1q_s8(xr + i), vld1q_s8(w + i));
+            b = vdotq_s32(b, vld1q_s8(xr + i + 16), vld1q_s8(w + i + 16));
+        }
+        for (; i < in; i += 16) a = vdotq_s32(a, vld1q_s8(xr + i), vld1q_s8(w + i));
+        sums[r] = vaddvq_s32(vaddq_s32(a, b));
     }
 }
 
