@@ -62,10 +62,15 @@ Muse. Earlier versions of the model are not read.
   more than AVX-512F/BW/VL: `src/kernels/avx512-vnni.cpp` (vpdpbusd, `-mavx512vnni`) and `avx512-bf16.cpp`
   (vdpbf16ps, `-mavx512bf16`), with `avx512-skx.cpp` doing without them (int8 by vpmaddubsw and vpmaddwd, the
   input's sign moved onto the weight so that the 16-bit pairs never saturate; BF16 widened to float32 for FMA), and
-  `src/kernels/amx.cpp` the rounded products on AMX tiles, on Linux. `src/kernels/spectral.h` the DFTs and the bins'
-  weights, which the plain and AVX-512 sets share, so that they compute the same values; `src/kernels/dispatch.cpp`
-  the sets, the first that runs the precision chosen for the CPU. `src/numeric.h`: the rounding to half precision and
-  BF16 and the int8 quantization that every set shares, so that the plain kernels multiply the same values.
+  `src/kernels/amx.cpp` the rounded products on AMX tiles, on Linux. `src/kernels/avx2/` holds the AVX2/FMA/F16C
+  family in the same split: `avx2.cpp` (element-wise ops, float32 attention, and pure-AVX2 int8 via `vpabsb`,
+  `vpsignb`, `vpmaddubsw` and `vpmaddwd`), `products.cpp` (F32, F16, Q8_0 and widened BF16 products and linear_group),
+  `codec.cpp`, `spectral.cpp` (sharing `spectral::Fft` on 8 lanes), `pack.cpp`, `int8.h`, `attention.h`,
+  `attention-bf16.h`, `products.h`, `avx2.h`, and `vnni.cpp` (256-bit `vpdpbusd`, `-mavxvnni`). `src/kernels/spectral.h`
+  the DFTs and the bins' weights, which the plain, AVX-512 and AVX2 sets share, so that they compute the same values;
+  `src/kernels/dispatch.cpp` the sets, the first that runs the precision chosen for the CPU. `src/numeric.h`: the
+  rounding to half precision and BF16 and the int8 quantization that every set shares, so that the plain kernels
+  multiply the same values.
 - `src/stages.*`: each request stage's time and multiply-adds, which the worker's `end` line gives.
 - `src/codec.*`: the codec's decoder, a sentence's latent to its samples at once.
 - `src/dit.*`: the DiT: a sentence's condition keys and values once (`prepare`), the time condition and its AdaLN
@@ -153,14 +158,17 @@ Build with `cmake -B build && cmake --build build -j`.
 
 ## Machines
 
-- Every kernel is written here, twice: plain C++ that runs on any CPU and is the reference in tests, and an x86 version
-  with AVX-512F/BW/VL, which takes VNNI and BF16 where the CPU has them, as both of Muse's hosts do. VBMI and
+- Every kernel is hand-written per ISA family (ROADMAP.md 2), with plain C++ as the reference in tests, sharing
+  `spectral::Fft` (`src/kernels/spectral.h`) so that spectral convolutions match plain to the bit at int8. VBMI and
   VP2INTERSECT are not used.
-- The x86 version is four sets, tried in this order: `amx` (Linux, with AMX-TILE, INT8 and BF16 beside the full
+- On x86-64 there are six sets, tried in this order: `amx` (Linux, with AMX-TILE, INT8 and BF16 beside the full
   AVX-512 set, and every thread granted the tile data) runs the int8 and BF16 products on tiles and the rest as
   `avx512` does; `avx512` takes vpdpbusd and vdpbf16ps; `avx512-vnni` (Cascade Lake, Ice Lake) vpdpbusd, with BF16
-  widened for FMA; `avx512-skx` (Skylake-SP) neither. The first that runs the precision asked for is chosen (at bf16
-  on Ice Lake, `avx512-vnni`); `IRODORI_KERNELS=<name>` forces one and fails if it cannot run.
+  widened for FMA; `avx512-skx` (Skylake-SP) neither; `avx2-vnni` (Intel 12th gen+, Zen 5) AVX2/FMA/F16C with 256-bit
+  AVX-VNNI `vpdpbusd` and BF16 widened for FMA; `avx2` (Haswell+, Zen 2/3) AVX2/FMA/F16C with int8 via `vpabsb`,
+  `vpsignb`, `vpmaddubsw` and `vpmaddwd`, and BF16 widened for FMA. Every x86 set runs `f32`, `bf16`, `int8`,
+  `attention=bf16` and compact `Q8_0` weights. The first that runs the precision asked for is chosen (at bf16 on Ice
+  Lake, `avx512-vnni`); `IRODORI_KERNELS=<name>` forces one and fails if it cannot run.
 - The kernels of each ISA live in a folder of their own behind one interface; another ISA is another folder.
 - At start the CPU is read with cpuid, the kernels are chosen, and the choice is logged. A CPU without the x86 set runs
   the plain kernels, and says so. When a set gave way for a part it lacks (AVX512_BF16 at bf16, or AMX's tile data
@@ -999,6 +1007,22 @@ On the development machine (booted 2026-12-16 03:40 UTC, steal 0%), 1102203 agai
 3.586, bf16 6.499 and 6.390 (the codec 12.68 and 13.05 s), the peak memory unchanged (898, 1,563 and 1,703 MiB). bf16
 lost 1.7% because the products' inputs are now rounded to BF16 by AVX-512F's integer instructions on every set, where
 vcvtneps2bf16 had rounded them, so that the code every set shares needs no AVX512_BF16.
+
+#### AVX2 and AVX-VNNI
+
+Measured on an AMD Ryzen 9 9950X (Zen 5, GCC 13.3, 2026-12-16): `kernels-check` passes on `avx512`, `avx512-vnni`,
+`avx512-skx`, `avx2-vnni` and `avx2` across `f32`, `bf16`, `int8`, `attention=bf16`, `Q8_0`, spectral convolutions and
+full-scale int8 pairs (bit-exact with `plain` at `int8`). `bench/say-snr.py` on v5-Small-MF Q8_0 (`はい。`, seed 3)
+gives identical audio between `avx2-vnni` and `avx2`: 19.09 dB vs `plain` at `int8` (`avx512` 20.13 dB), 38.90 dB at
+`bf16` (`avx512` 39.90 dB), 92.26 dB at `f32` (`avx512` 92.26 dB) and 19.29 dB at `int8,attention=bf16`. Warm
+`stage-profile` (250 frames, 3 repeats, `taskset -c 0,1`, 2 threads) on v5-Small-MF Q8_0:
+
+| Set | DiT `int8` | DiT `bf16` | DiT `f32` | Codec `int8` | Codec `bf16` | Codec `f32` |
+|---|---|---|---|---|---|---|
+| `avx512` | 69.5 ms | 121.9 ms | 232.7 ms | 400.2 ms | 667.7 ms | 1221.8 ms |
+| `avx512-skx` | 169.9 ms | 223.9 ms | — | — | — | — |
+| `avx2-vnni` | 128.5 ms | 448.3 ms | 428.2 ms | 729.1 ms | 2341.7 ms | 2195.5 ms |
+| `avx2` | 301.6 ms | 448.3 ms | 425.8 ms | 1511.1 ms | 2341.7 ms | 2198.1 ms |
 
 ### Open questions
 

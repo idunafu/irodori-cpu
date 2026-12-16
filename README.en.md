@@ -119,7 +119,7 @@ Both take a reference's voice, `--voice none` (the model chooses the voice), ins
 
 ## Accuracy and speed
 
-`--precision` chooses the precision of the DiT's and the codec's matrix products. `int8`, the default, is the fastest and takes the least memory. `f32` gives the speech closest to the official implementation. Against `f32`, `int8` and `bf16` sound like another take of the same sentence, as easy to make out. Every precision runs with AVX-512F/BW/VL. `int8` runs several times faster on a CPU with AVX512_VNNI, and on a Xeon with AMX under Linux, `int8` and `bf16` multiply on AMX.
+`--precision` chooses the precision of the DiT's and the codec's matrix products. `int8`, the default, is the fastest and takes the least memory. `f32` gives the speech closest to the official implementation. Against `f32`, `int8` and `bf16` sound like another take of the same sentence, as easy to make out. Every precision runs with AVX2, FMA and F16C or with AVX-512F/BW/VL. `int8` runs several times faster on a CPU with AVX-VNNI or AVX512_VNNI, and on a Xeon with AMX under Linux, `int8` and `bf16` multiply on AMX.
 
 Measured on a GCP c4d-highcpu-4 (AMD EPYC 9B45, 4 vCPU) with 20 sentences, about 150 s of speech (2026-12-16). Speed is given as seconds of speech made a second (RTFx).
 
