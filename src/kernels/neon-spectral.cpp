@@ -27,8 +27,22 @@ using Fft = spectral::Fft<Lanes>;
 
 // Blocks go through their products in groups, so that each bin's weights are read once for them, and a group takes
 // blocks of several phases, so that its tiles are full: 16 blocks are 32 rows of a complex bin, a tile of the sme set, and
-// 18 are 36, tiles of 6 rows.
-inline int64_t group_blocks(const Layout & l) { return l.rows == 6 ? 18 : 16; }
+// 18 are 36, tiles of 6 rows. When total blocks are fewer than one full group per thread, shrink the group (keeping
+// complex bins a multiple of the tile's rows) so every thread gets work.
+inline int64_t group_blocks(const Layout & l, int64_t total) {
+    const int64_t max_size = l.rows == 6 ? 18 : 16;
+    const int64_t want = std::max<int64_t>(1, threads());
+    if (total >= want * max_size) return max_size;
+    const int64_t step = l.rows == 6 ? 3 : l.rows == 4 ? 2 : 8;
+    const int64_t target = (total + want - 1) / want;
+    return std::min<int64_t>(max_size, std::max<int64_t>(step, (target + step - 1) / step * step));
+}
+
+inline int64_t total_blocks(const spectral::Blocks & blocks, int64_t dilation) {
+    int64_t total = 0;
+    for (int64_t p = 0; p < dilation; p++) total += (blocks.frames(p) + spectral::kStep - 1) / spectral::kStep;
+    return total;
+}
 
 /** Blocks one after the other in a phase: its outputs s0 to s1, s0 a multiple of spectral::kStep. */
 struct Piece {
@@ -221,7 +235,7 @@ void spectral_unit(const Isa & isa, float * x, int64_t t, const ResidualUnit & u
     const int64_t c = spectral_channels(u.spectrum), d = u.dilation;
     if (w2.k != 1 || w2.in != c || w2.out != c) throw std::logic_error("a spectral residual unit's conv2 is not a linear layer back to its input");
     const Blocks blocks{t, d};
-    const Groups groups(blocks, d, group_blocks(layout(isa, u.spectrum[0].format)));
+    const Groups groups(blocks, d, group_blocks(layout(isa, u.spectrum[0].format), total_blocks(blocks, d)));
     // A group writes its sums over its input, so the pieces beside its own read the frames beyond them from copies.
     std::vector<float> halo(groups.pieces.size() * 2 * kReach * (size_t) c);
     for (size_t i = 0; i < groups.pieces.size(); i++) {
@@ -269,7 +283,7 @@ void conv1d_spectral(const Isa & isa, const float * x, int64_t t, const Packed *
     using namespace spectral;
     const int64_t c = spectral_channels(bins), d = dilation;
     const Blocks blocks{t, d};
-    const Groups groups(blocks, d, group_blocks(layout(isa, bins[0].format)));
+    const Groups groups(blocks, d, group_blocks(layout(isa, bins[0].format), total_blocks(blocks, d)));
     parallel_for(groups.size(), [&](int64_t group) {
         const size_t first = groups.first[(size_t) group];
         const Piece * pieces = &groups.pieces[first];

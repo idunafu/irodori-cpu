@@ -73,8 +73,15 @@ void unit(const Isa & isa, const float * x, float * out, int64_t t, const Residu
     const Form f2 = form(isa, w2.format);
     const int64_t bytes2 = row_bytes(f2, mid);
     const int64_t ot1 = panels(w1.out, layout(isa, w1.format)), ot2 = panels(w2.out, layout(isa, w2.format));
-    parallel_for((t + kChunk - 1) / kChunk, [&](int64_t chunk) {
-        const int64_t r0 = chunk * kChunk, n = std::min(kChunk, t - r0);
+    const int64_t tile_rows = std::max(layout(isa, w1.format).rows, layout(isa, w2.format).rows);
+    const int64_t max_tiles = kChunk / tile_rows, n_tiles = (t + tile_rows - 1) / tile_rows;
+    const int64_t want = std::max<int64_t>(1, threads());
+    // Keep at least one chunk per thread (aligned to whole tiles, each at most kChunk rows) so short blocks like blk.0 use every core.
+    const int64_t n_chunks = std::max<int64_t>((n_tiles + max_tiles - 1) / max_tiles, std::min<int64_t>(want, n_tiles));
+    parallel_for(n_chunks, [&](int64_t chunk) {
+        const int64_t r0 = (chunk * n_tiles / n_chunks) * tile_rows;
+        const int64_t r1 = std::min(t, ((chunk + 1) * n_tiles / n_chunks) * tile_rows);
+        const int64_t n = r1 - r0;
         Product q1 = p1;
         if (!rounds_input(w1)) {
             const int64_t lo = std::max<int64_t>(0, r0 + q1.terms[0].offset);
