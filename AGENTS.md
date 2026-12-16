@@ -1219,6 +1219,32 @@ Alternately over 3 rounds on the same Neoverse-N1 (medians, ms; `kernels-check` 
 27.4–29.5 GFLOPS on 1 thread and from 91.7–103.5 to 100.1–110.4 GFLOPS on 4. `attention` bf16 gained 1.10x from 0b0ad37's
 4x `round_values` (21.27 to 19.12 ms on 1 thread, `q=240`) and another 1.01x–1.02x from d51256b (to 18.97 ms).
 
+The spectral residual units were then optimized in ca65a02: hoisting `spectral::twiddles()` out of the channel loop (which
+had emitted a per-4-channel `ldar` acquire barrier), splitting the 16-point complex DFT into two 8-point halves with signed
+twiddles (removing vector `fneg` and skipping dead inverse outputs 26..31), applying 4x-unrolled sequential `snake_row`
+into an L1-resident 32-frame block buffer (`neon.h` hoisting `alpha`/`inv_alpha`), fusing complex-bin rounding and sign/swap
+stores in `store_rows` with a thread-local `zero_bias`, fusing inverse DFT, `snake2` and per-row max-abs per 26-frame block
+at int8 into an L1 buffer (10–20 KB instead of ~360 KB), chunking `conv2` + 4x-unrolled residual add by `kChunk`, and
+guarding `group_blocks`, `unit()` and `elementwise_chunks` with `in_parallel()`.
+
+End-to-end on the same Neoverse-N1 (v5-Small-MF Q8_0, `dotprod`, int8, 4 threads, the 20 standard sentences = 142.3 s of
+speech in a voice file, 3 alternating rounds each vs `ba639fe`, steal 0.10–0.13%, 20/20 sentences SHA-256 identical;
+`stage-profile` 96 codec / 240 DiT frames, 3 repeats):
+
+| Build | RTFx (median) | Synthesis | Text | Sampling | Codec | First audio | Peak RSS |
+|---|---|---|---|---|---|---|---|
+| `ba639fe` (`main`) | 3.284 | 43.30 s | 2.99 s | 16.05 s | 23.95 s | 1.171 s | 919 MiB |
+| `3de1660` (`feat/arm` before spectral) | 3.363 | 42.30 s | 2.99 s | 15.50 s | 23.47 s | 1.144 s | 919 MiB |
+| `ca65a02` (`feat/arm` + spectral) | 3.470 (+5.66%) | 41.00 s | 3.00 s | 15.54 s | 22.12 s (+8.28%) | 1.130 s | 916 MiB |
+
+In `stage-profile`, codec total dropped from 645.00 ms (`ba639fe`) to 630.87 ms (`3de1660`) to 592.22 ms (`ca65a02`,
++8.91%): `residual 192` 858.56 to 782.35 ms (+9.7%), `residual 96` 618.80 to 553.30 ms (+11.8%), `residual 384` 86.66 to
+79.92 ms (+8.4%), `conv_out` 52.50 to 40.80 ms (1.29x), `up 192x96` 145.59 to 132.08 ms (+10.2%); DiT dropped from 268.78
+to 259.62 ms (+3.5%, `attention` 51.43 to 46.62 ms, `swiglu` 8.43 to 4.68 ms, `sigmoid_gate` 3.17 to 2.01 ms). Note that
+an attempt to hoist `w_scales`/`bias` in `dotprod-tiles.cpp`'s `tile<6>` epilogue caused GCC 11 to spill one accumulator
+(`q13`/`q16`) inside the `sdot` inner loop, regressing DiT by ~5–8 ms, so `tile<6>` was kept untouched. `tests/say-snr.py`
+gave 46.7 dB at f32 from the Q8_0 file for both `dotprod` and `neon`.
+
 ### Continuations
 
 The checks of a continuation against the official implementation on an Apple M5 with the plain kernels (2026-12-16,
